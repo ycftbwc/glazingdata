@@ -52,7 +52,12 @@ Payload bytes per frame × fps, per lane (balanced error correction):
 | 64×40 (L) | 1129 B | ~33 KB/s | ~66 KB/s |
 | 84×52 (XL) | 1942 B | ~57 KB/s | ~114 KB/s |
 
-Multiply by lane count. Real-world rate is bounded by the receiver camera
+Multiply by lane count. The 4-color mode carries half and the binary
+(black & white) mode a quarter of these rates — use them when the screen/camera
+color reproduction is too poor for 16 colors; binary cells are far larger
+targets than QR modules at the same frame size.
+
+Real-world rate is bounded by the receiver camera
 (typically 30 fps capture), focus, distance, and decode CPU — expect a
 fraction of the theoretical display rate, in the same range as other
 browser screen-to-camera systems. The receiver UI shows measured
@@ -72,10 +77,14 @@ accepted-frame throughput live.
 - **Favorite send profiles** (saved transport presets)
 - Pause/resume, loop toggle, fullscreen sender stage, screen wake-lock
 - Camera selection, adaptive auto corner detection (Otsu threshold +
-  largest bright component), automatic alignment refinement search,
-  header-bypass sampling once grid parameters are learned, gain-tolerant
-  color classification (PWM banding/vignetting), draggable corners, blur
-  rejection threshold, rectified-preview feedback
+  largest bright component, median-smoothed and locked once headers decode —
+  manual corner dragging is only a fallback), automatic alignment refinement
+  search, header-bypass sampling once grid parameters are learned,
+  gain-tolerant classification (PWM banding/vignetting), blur rejection
+  threshold, rectified-preview feedback
+- Color modulation ladder: 16 colors (fastest) → 4 colors → black & white
+  (most robust on poor screens/cameras), auto-detected by the receiver from
+  each frame's header strip
 - Sender frames are vsync-locked (drawn only inside `requestAnimationFrame`)
   so rolling-shutter cameras don't capture half-old/half-new frames, and the
   stage aspect matches the grid so cells render square; defaults are

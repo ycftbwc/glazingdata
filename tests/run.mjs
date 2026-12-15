@@ -127,6 +127,37 @@ ok(G.GF256.gfMul(200, G.GF256.gfInv(200)) === 1, 'gfInv');
   ok(sampled.ok && eqBytes(sampled.bytes.subarray(0, 700), wire), 'matrix identity sample round-trip');
 }
 
+// ---------- Modulation modes: 4-color (2bpp) and binary (1bpp) ----------
+{
+  const profile = M.PROFILES.S;
+  for (const modeId of [1, 2]) {
+    const nsym = 24;
+    const cap = M.capacityForMode(profile, modeId);
+    const block = P.framePayloadCapacity(cap, nsym);
+    const session = { sessionId: 4242, totalLen: 99999, blockSize: block, K: 150, flags: 0 };
+    const wire = P.packFrame(session, 3, prngBytes(block, 17), nsym);
+    ok(wire.length <= cap, 'mode ' + modeId + ' wire fits capacity (' + wire.length + ' <= ' + cap + ')');
+    const strip = P.stripEncode({ gridW: profile.gridW, gridH: profile.gridH, nsym, frameLen: wire.length, mode: modeId });
+    const lane = M.rasterizeLane(640, 480, wire, profile, strip, modeId);
+    const idSample = M.sampleLane(lane, [[0, 0], [639, 0], [639, 479], [0, 479]]);
+    ok(idSample.ok && idSample.strip.mode === modeId &&
+       eqBytes(idSample.bytes.subarray(0, wire.length), wire),
+       'mode ' + modeId + ' identity round-trip');
+    // Warped + dim + banded + noisy camera: binary especially must survive.
+    const quad = [[60, 45], [580, 65], [565, 435], [80, 450]];
+    const cam = Hg.simulateCamera(lane, quad, 640, 480, {
+      noise: 12, brightness: 0.72, banding: 0.25, vignette: 0.3, seed: 8,
+    });
+    const s = M.sampleLane(cam, quad);
+    const un = s.ok && P.unpackFrame(s.bytes.slice(0, s.strip.frameLen), nsym);
+    ok(s.ok && un && un.ok, 'mode ' + modeId + ' survives warped noisy/banded camera');
+  }
+  ok(M.capacityForMode(M.PROFILES.S, 0) === 432 &&
+     M.capacityForMode(M.PROFILES.S, 1) === 216 &&
+     M.capacityForMode(M.PROFILES.S, 2) === 108,
+     'capacityForMode scales 432/216/108 for S grid');
+}
+
 // ---------- Simulated camera end-to-end (single lane, multi-block) ----------
 async function cameraE2E({ profileId, lanes, payloadSize, noise, brightness, seed }) {
   const profile = M.PROFILES[profileId];
