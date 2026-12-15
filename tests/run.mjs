@@ -235,6 +235,18 @@ async function cameraE2E({ profileId, lanes, payloadSize, noise, brightness, see
      'knownParams bypass samples data without a readable header');
 }
 
+// ---------- Square-cell lane aspect ----------
+{
+  let aspectOk = true;
+  for (const p of Object.values(M.PROFILES)) {
+    const D = M.LAYOUT.data;
+    const expected = ((D.y1 - D.y0) / p.gridH) / ((D.x1 - D.x0) / p.gridW);
+    if (Math.abs(M.laneAspect(p) - expected) > 1e-9) aspectOk = false;
+    if (!(M.laneAspect(p) > 0.8 && M.laneAspect(p) < 1.3)) aspectOk = false;
+  }
+  ok(aspectOk, 'laneAspect(profile) yields square cells (~1.0-1.1)');
+}
+
 // ---------- Palette separation ----------
 {
   let minD = Infinity;

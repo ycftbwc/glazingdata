@@ -60,7 +60,9 @@ accepted-frame throughput live.
 
 ## Features (LocalSend-style)
 
-- Send **multiple files, a whole folder, or a text message** (drag & drop supported)
+- Send **multiple files, a whole folder, or a text message** (drag & drop supported);
+  images are auto-transcoded to small AVIF (max 1280px, WebP/JPEG fallback,
+  original kept if nothing is smaller) so photos cross the link fast
 - Receive: per-file save, **download all**, or **save into a chosen folder**
   (`showDirectoryPicker` where available)
 - Optional **gzip compression** when smaller
@@ -75,8 +77,12 @@ accepted-frame throughput live.
   color classification (PWM banding/vignetting), draggable corners, blur
   rejection threshold, rectified-preview feedback
 - Sender frames are vsync-locked (drawn only inside `requestAnimationFrame`)
-  so rolling-shutter cameras don't capture half-old/half-new frames;
-  defaults are modest-hardware friendly (Small grid, 15 fps)
+  so rolling-shutter cameras don't capture half-old/half-new frames, and the
+  stage aspect matches the grid so cells render square; defaults are
+  modest-hardware friendly (Small grid, 15 fps)
+- Landscape phones work on both sides (stage follows lane aspect, camera box
+  follows video aspect); a Rotate-frame control handles cameras that deliver
+  sideways frames, and gated temporal blending averages out screen flicker
 - No encryption: payloads travel only as light between the two devices
   (nothing is uploaded), but anyone who can see the sender screen can read it
 - **Loopback simulator**: fake camera with perspective warp, dimming and
