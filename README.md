@@ -63,6 +63,24 @@ fraction of the theoretical display rate, in the same range as other
 browser screen-to-camera systems. The receiver UI shows measured
 accepted-frame throughput live.
 
+### Getting a reliable link on modest hardware
+
+Monitor *resolution* per se is not the limiter — the **physical size of
+each QR module / color cell on the screen** is (displayed code size ÷
+modules per code, times pixel pitch), together with camera distance and
+focus. A half-screen browser window on a 4K monitor still produces tiny
+modules. For weak screens/cameras:
+
+- Send **fullscreen** (`Fullscreen` button / F11) at max brightness, phone
+  steady at 25–50 cm, screen filling the camera frame.
+- Start with the most forgiving settings — XS/Small grid, **Black & white**
+  modulation, 10–15 fps, High error correction, QR size **Reliable** — and
+  only raise speed/density once frames flow steadily.
+- Progress is fountain-coded: the receiver needs only a steady trickle of
+  good frames, not every frame. If progress stalls, the usual causes are
+  distance/focus, glare, or codes that are physically too small — not the
+  transfer protocol.
+
 ## Features (LocalSend-style)
 
 - Send **multiple files, a whole folder, or a text message** (drag & drop supported);

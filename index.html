@@ -105,6 +105,14 @@
             </select>
           </label>
         </div>
+        <label class="field" id="qrSizeField" style="display:none">
+          <span>QR frame size <em>(smaller = far more reliable, slower)</em></span>
+          <select id="qrSize">
+            <option value="220" selected>Reliable — small codes, big modules</option>
+            <option value="500">Balanced</option>
+            <option value="900">Dense — fast on good cameras</option>
+          </select>
+        </label>
         <label class="check"><input id="sendCompress" type="checkbox" checked> Compress when smaller (gzip)</label>
         <label class="check"><input id="sendLoop" type="checkbox" checked> Loop until receiver confirms complete</label>
         <div class="field">
@@ -116,7 +124,7 @@
           </div>
         </div>
         <button id="startSendBtn" class="btn primary big" type="button">Start sending</button>
-        <p class="hint">Tip: make the sender screen as big and bright as possible, then point the receiver camera at it. Modest screens/cameras? Start with XS or Small grid at 10–15 fps and raise speed only once frames flow steadily.</p>
+        <p class="hint">Tip: press <strong>Fullscreen</strong> while sending and hold the phone 25–50 cm away, steady. What matters is the <em>physical</em> size of each QR module/cell on your monitor (window size on screen ÷ modules per code), not the pixel resolution — a half-screen window on a 4K monitor still makes tiny modules. Modest screens/cameras? XS/Small grid, Black &amp; white, 10–15 fps, QR “Reliable” size; raise speed only once frames flow steadily.</p>
       </div>
     </div>
 

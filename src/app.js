@@ -52,6 +52,7 @@
     $('profileField').style.display = v === 'color' ? '' : 'none';
     $('eccField').style.display = v === 'color' ? '' : 'none';
     $('modField').style.display = v === 'color' ? '' : 'none';
+    $('qrSizeField').style.display = v === 'qr' ? '' : 'none';
   });
   const getRecvMode = segmented('recvModeSeg', (v) => {
     $('lanesField').style.display = v === 'color' ? '' : 'none';
@@ -557,7 +558,7 @@
     const profile = M.PROFILES[$('gridProfile').value];
     const nsym = mode === 'qr' ? 24 : parseInt($('sendEcc').value, 10);
     const modMode = mode === 'color' ? parseInt($('sendModulation').value, 10) : 0;
-    const cap = mode === 'qr' ? 500 : M.capacityForMode(profile, modMode);
+    const cap = mode === 'qr' ? parseInt($('qrSize').value, 10) : M.capacityForMode(profile, modMode);
     const blockSize = P.framePayloadCapacity(cap, nsym);
     if (blockSize <= 0) { alert('Frame too small for this error correction level.'); return; }
     if (mode === 'qr' && typeof qrcode === 'undefined') {
@@ -635,7 +636,7 @@
     startedAt: 0, rateSamples: [],
     stripFails: 0, lastRefineAt: 0, wantRefine: false, refinedForFailKey: '',
     knownParams: null, smoothRefs: null, smoothSession: null,
-    headerOk: 0, bypassFails: 0, qrCanvas: null,
+    headerOk: 0, bypassFails: 0, qrCanvas: null, qrPrev: null,
     rotate: 0, prevFrame: null,
     locked: false, detHistory: [],
   };
@@ -848,6 +849,7 @@
     recvState.smoothSession = null;
     recvState.headerOk = 0;
     recvState.bypassFails = 0;
+    recvState.qrPrev = null;
     recvState.stripFails = 0;
     recvState.pendingBlob = null;
     recvState.received = null;
@@ -1021,6 +1023,18 @@
 
     if (mode === 'qr') {
       if (typeof jsQR === 'undefined') { setRecvStatus('QR decoder library failed to load.'); return; }
+      // Change gate: don't re-run the (expensive) QR locator on the same
+      // sender frame — at low sender fps most camera ticks are duplicates.
+      if (recvState.qrPrev && recvState.qrPrev.length === img.data.length) {
+        let diff = 0, n = 0;
+        const pf = recvState.qrPrev;
+        for (let i = 0; i < img.data.length; i += 64) {
+          diff += Math.abs(img.data[i] - pf[i]) + Math.abs(img.data[i + 1] - pf[i + 1]);
+          n += 2;
+        }
+        if (n && diff / n < 10) return;
+      }
+      recvState.qrPrev = new Uint8ClampedArray(img.data);
       // Downscaled first: cheaper locator and often better on dense codes;
       // full resolution as fallback.
       let res = null;
