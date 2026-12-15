@@ -252,9 +252,34 @@
   const sendState = {
     running: false, paused: false, timer: null, statsTimer: null,
     session: null, encoder: null, profile: null, nsym: 24, lanes: 1,
-    mode: 'color', fps: 30, loop: true, seqBase: 0, ticks: 0,
+    mode: 'color', fps: 15, loop: true, seqBase: 0, ticks: 0,
     wireBytesTotal: 0, startedAt: 0, wakeLock: null, targetSeq: Infinity,
+    rafId: null, nextAt: 0,
   };
+
+  // Vsync-locked sender clock: frames are drawn inside requestAnimationFrame
+  // so each displayed frame is presented cleanly for whole refresh cycles.
+  // A free-running setInterval often flips mid-refresh, and rolling-shutter
+  // cameras then capture half-old/half-new frames (a major real-world
+  // failure mode that the simulator — which samples whole frames — hides).
+  function startSenderClock() {
+    stopSenderClock();
+    sendState.nextAt = performance.now() + 50;
+    const loop = (ts) => {
+      if (!sendState.running) { sendState.rafId = null; return; }
+      if (!sendState.paused && ts >= sendState.nextAt) {
+        sendTick();
+        sendState.nextAt = ts + 1000 / sendState.fps;
+        while (sendState.nextAt <= ts) sendState.nextAt += 1000 / sendState.fps;
+      }
+      sendState.rafId = requestAnimationFrame(loop);
+    };
+    sendState.rafId = requestAnimationFrame(loop);
+  }
+  function stopSenderClock() {
+    if (sendState.rafId != null) cancelAnimationFrame(sendState.rafId);
+    sendState.rafId = null;
+  }
 
   async function buildSession(fileEntries, opts) {
     const filesData = [];
@@ -373,15 +398,14 @@
   function pauseSender(finished) {
     sendState.paused = true;
     $('pauseSendBtn').textContent = 'Resume';
-    if (sendState.timer) { clearInterval(sendState.timer); sendState.timer = null; }
+    stopSenderClock();
   }
   function resumeSender() {
     if (!sendState.session) return;
     sendState.paused = false;
     $('pauseSendBtn').textContent = 'Pause';
     if (sendState.wakeLock === null) requestWakeLock();
-    if (sendState.timer) clearInterval(sendState.timer);
-    sendState.timer = setInterval(sendTick, 1000 / sendState.fps);
+    startSenderClock();
     sendTick();
   }
   async function requestWakeLock() {
@@ -398,7 +422,7 @@
   function stopSender() {
     sendState.running = false;
     sendState.paused = false;
-    if (sendState.timer) clearInterval(sendState.timer);
+    stopSenderClock();
     if (sendState.statsTimer) clearInterval(sendState.statsTimer);
     sendState.timer = null; sendState.statsTimer = null;
     releaseWakeLock();
@@ -425,7 +449,7 @@
     const fps = parseInt($('sendFps').value, 10);
     const profile = M.PROFILES[$('gridProfile').value];
     const nsym = mode === 'qr' ? 24 : parseInt($('sendEcc').value, 10);
-    const cap = mode === 'qr' ? 760 : M.capacityBytes(profile);
+    const cap = mode === 'qr' ? 300 : M.capacityBytes(profile);
     const blockSize = P.framePayloadCapacity(cap, nsym);
     if (blockSize <= 0) { alert('Frame too small for this error correction level.'); return; }
     if (mode === 'qr' && typeof qrcode === 'undefined') {
@@ -469,8 +493,7 @@
       (built.session.flags & P.FLAG_COMPRESSED ? ' · compressed' : '');
     sizeSendCanvas();
     requestWakeLock();
-    if (sendState.timer) clearInterval(sendState.timer);
-    sendState.timer = setInterval(sendTick, 1000 / fps);
+    startSenderClock();
     sendTick();
     if (sendState.statsTimer) clearInterval(sendState.statsTimer);
     sendState.statsTimer = setInterval(updateSendStats, 250);
@@ -502,6 +525,8 @@
     processCanvas: document.createElement('canvas'),
     startedAt: 0, rateSamples: [],
     stripFails: 0, lastRefineAt: 0, wantRefine: false, refinedForFailKey: '',
+    knownParams: null, smoothRefs: null, smoothSession: null,
+    headerOk: 0, bypassFails: 0, qrCanvas: null,
   };
   recvState.core = new ReceiverCore(onReceiveComplete);
 
@@ -623,8 +648,8 @@
     const constraints = {
       audio: false,
       video: deviceId
-        ? { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-        : { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        ? { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } }
+        : { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
     };
     try {
       const stream = await navigator.mediaDevices.getUserMedia(constraints);
@@ -667,6 +692,12 @@
   $('resetRecvBtn').addEventListener('click', () => {
     recvState.core.reset();
     recvState.lastHashByLane = {};
+    recvState.knownParams = null;
+    recvState.smoothRefs = null;
+    recvState.smoothSession = null;
+    recvState.headerOk = 0;
+    recvState.bypassFails = 0;
+    recvState.stripFails = 0;
     recvState.pendingBlob = null;
     recvState.received = null;
     $('recvFileList').innerHTML = '';
@@ -769,7 +800,20 @@
 
     if (mode === 'qr') {
       if (typeof jsQR === 'undefined') { setRecvStatus('QR decoder library failed to load.'); return; }
-      const res = jsQR(img.data, pw, ph, { inversionAttempts: 'attemptBoth' });
+      let res = jsQR(img.data, pw, ph, { inversionAttempts: 'attemptBoth' });
+      if (!res || !res.binaryData) {
+        // Dense codes sometimes locate better downscaled.
+        if (!recvState.qrCanvas) recvState.qrCanvas = document.createElement('canvas');
+        const qc = recvState.qrCanvas;
+        const qw = 512, qh = Math.max(2, Math.round(ph * 512 / pw));
+        if (qc.width !== qw || qc.height !== qh) { qc.width = qw; qc.height = qh; }
+        const qctx = qc.getContext('2d', { willReadFrequently: true });
+        qctx.drawImage(proc, 0, 0, qw, qh);
+        try {
+          const qimg = qctx.getImageData(0, 0, qw, qh);
+          res = jsQR(qimg.data, qw, qh, { inversionAttempts: 'attemptBoth' });
+        } catch (e) { /* ignore */ }
+      }
       if (!res || !res.binaryData) return;
       const wire = new Uint8Array(res.binaryData);
       const h = quickHash(wire);
@@ -790,12 +834,26 @@
     for (let lane = 0; lane < lanes; lane++) {
       const laneQuad = Hg.splitQuad(quadPx, lanes, lane);
       if (!laneQuad) continue;
-      const sampled = M.sampleLane(img, laneQuad);
+      let sampled = M.sampleLane(img, laneQuad, { refs: recvState.smoothRefs });
+      let bypass = false;
+      if (!sampled.ok && sampled.reason === 'strip' && recvState.knownParams) {
+        // Header glitched this frame; grid/nsym/frameLen are already known
+        // from earlier frames, so sample the data area directly.
+        const s2 = M.sampleLane(img, laneQuad, { knownParams: recvState.knownParams, refs: recvState.smoothRefs });
+        if (s2.ok) { sampled = s2; bypass = true; }
+      }
       if (!sampled.ok) {
         if (lane === 0 && sampled.reason === 'strip') recvState.stripFails++;
         continue;
       }
-      if (lane === 0) recvState.stripFails = 0;
+      if (lane === 0 && !bypass) {
+        recvState.stripFails = 0;
+        recvState.headerOk++;
+        recvState.knownParams = {
+          gridW: sampled.strip.gridW, gridH: sampled.strip.gridH,
+          nsym: sampled.strip.nsym, frameLen: sampled.strip.frameLen,
+        };
+      }
       anyOk = true;
       if (lane === 0) drawRectified(sampled);
       if (sampled.lowConfFrac > thr) {
@@ -809,15 +867,32 @@
       const r = recvState.core.feed(wire, sampled.strip.nsym);
       if (r.status === 'bad') {
         setRecvStatus('Frame rejected (' + r.reason + ') — align corners carefully and hold steady.');
+        if (bypass && ++recvState.bypassFails >= 5) {
+          // Cached header params no longer match (sender settings changed).
+          recvState.knownParams = null;
+          recvState.bypassFails = 0;
+        }
       } else if (r.status === 'frame' || r.status === 'complete') {
+        recvState.bypassFails = 0;
         setRecvStatus('Receiving… ' + Math.round(recvState.core.progress() * 100) + '% of blocks solved');
+        // Smooth calibration refs over time (per session) to average out
+        // sensor noise/banding when classifying subsequent frames.
+        if (lane === 0 && sampled.refs) {
+          if (recvState.smoothSession !== recvState.core.sessionId) {
+            recvState.smoothRefs = null;
+            recvState.smoothSession = recvState.core.sessionId;
+          }
+          recvState.smoothRefs = recvState.smoothRefs
+            ? recvState.smoothRefs.map((ref, i) => ref.map((v, c) => v * 0.65 + sampled.refs[i][c] * 0.35))
+            : sampled.refs.map((ref) => [...ref]);
+        }
       }
       if (recvState.core.completed) break;
     }
     // Header unreadable repeatedly: alignment is likely off by a few px.
     const now = Date.now();
     if (!recvState.core.completed &&
-        (recvState.wantRefine || (recvState.stripFails >= 3 && now - recvState.lastRefineAt > 1500))) {
+        (recvState.wantRefine || (!anyOk && recvState.stripFails >= 3 && now - recvState.lastRefineAt > 1500))) {
       recvState.wantRefine = false;
       recvState.lastRefineAt = now;
       recvState.stripFails = 0;
@@ -826,7 +901,8 @@
         ? 'Alignment auto-refined — looking for frames…'
         : 'Alignment search found no better corners. Drag the 4 handles exactly onto the white screen border, brighten the sender screen, and try the Small grid.');
     } else if (!anyOk && recvState.tick % 10 === 0) {
-      setRecvStatus('Waiting for a decodable header… make the sender fill the frame, bright and steady; Small grid (36×24) is the most forgiving.');
+      setRecvStatus('Waiting for a decodable header (headers ok: ' + recvState.headerOk +
+        ', accepted: ' + recvState.core.accepted + ')… fill the frame, bright and steady; XS/Small grid is most forgiving.');
     }
     updateRecvStats();
   }

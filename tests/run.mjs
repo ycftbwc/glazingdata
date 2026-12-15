@@ -197,6 +197,43 @@ async function cameraE2E({ profileId, lanes, payloadSize, noise, brightness, see
   const r = await cameraE2E({ profileId: 'S', lanes: 2, payloadSize: 4000, noise: 8, brightness: 0.9, seed: 31337 });
   ok(r.openedOK, 'simulated-camera E2E dual lane (4KB, K=' + r.K + ', fed=' + r.fed + ' ticks)');
 }
+{
+  const r = await cameraE2E({ profileId: 'XS', lanes: 1, payloadSize: 2500, noise: 12, brightness: 0.75, seed: 4242 });
+  ok(r.openedOK, 'simulated-camera E2E XS grid, noisy+dim (2.5KB, K=' + r.K + ', fed=' + r.fed + ')');
+}
+
+// ---------- PWM banding + header-bypass robustness ----------
+{
+  const profile = M.PROFILES.S;
+  const nsym = 40;
+  const block = P.framePayloadCapacity(M.capacityBytes(profile), nsym);
+  const session = { sessionId: 999, totalLen: 99999, blockSize: block, K: 150, flags: 0 };
+  const wire = P.packFrame(session, 7, prngBytes(block, 42), nsym);
+  const strip = P.stripEncode({ gridW: profile.gridW, gridH: profile.gridH, nsym, frameLen: wire.length });
+  const lane = M.rasterizeLane(760, 570, wire, profile, strip);
+  const quad = [[70, 55], [950, 80], [930, 690], [95, 715]];
+  const cam = Hg.simulateCamera(lane, quad, 1024, 768, { banding: 0.25, noise: 10, seed: 3 });
+  const s = M.sampleLane(cam, quad);
+  const un = s.ok && P.unpackFrame(s.bytes.slice(0, s.strip.frameLen), nsym);
+  ok(s.ok && un && un.ok, 'PWM banding 0.25 still decodes (penalized gain classifier)');
+
+  // Header strip destroyed -> normal sampling fails, known-params bypass works.
+  const lane2 = M.rasterizeLane(640, 480, wire, profile, strip);
+  for (let y = Math.floor(0.14 * 480); y < Math.floor(0.27 * 480); y++) {
+    for (let x = Math.floor(0.05 * 640); x < Math.floor(0.95 * 640); x++) {
+      const o = (y * 640 + x) * 4;
+      lane2.data[o] = lane2.data[o + 1] = lane2.data[o + 2] = 0;
+    }
+  }
+  const idQuad = [[0, 0], [639, 0], [639, 479], [0, 479]];
+  const sFail = M.sampleLane(lane2, idQuad);
+  const sBypass = M.sampleLane(lane2, idQuad, {
+    knownParams: { gridW: profile.gridW, gridH: profile.gridH, nsym, frameLen: wire.length },
+  });
+  ok(!sFail.ok && sFail.reason === 'strip', 'destroyed header strip fails normal sampling');
+  ok(sBypass.ok && eqBytes(sBypass.bytes.subarray(0, wire.length), wire),
+     'knownParams bypass samples data without a readable header');
+}
 
 // ---------- Palette separation ----------
 {

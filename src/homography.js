@@ -204,7 +204,9 @@
 
   // Warp srcImg into a fresh camW x camH image such that src's unit square
   // lands on `quad` (px in camera coords). Used by the simulator/test rig.
-  // opts: {noise (0..~30 per-channel gaussian-ish), brightness 0..1.5, seed}
+  // opts: {noise (0..~30 per-channel gaussian-ish), brightness 0..1.5, seed,
+  //        banding 0..0.6 (PWM/rolling-shutter row gain stripes),
+  //        vignette 0..0.6 (radial falloff toward frame edges)}
   function simulateCamera(srcImg, quad, camW, camH, opts) {
     opts = opts || {};
     const H = homographyFromQuad(quad);
@@ -238,11 +240,17 @@
             return [srcImg.data[oo], srcImg.data[oo + 1], srcImg.data[oo + 2]];
           };
           const c00 = px(x0, y0), c10 = px(x1, y0), c01 = px(x0, y1), c11 = px(x1, y1);
+          let gain = bright;
+          if (opts.banding) gain *= 1 - opts.banding * (0.5 + 0.5 * Math.sin(y / 9.0));
+          if (opts.vignette) {
+            const ndx = (x - camW / 2) / (camW / 2), ndy = (y - camH / 2) / (camH / 2);
+            gain *= 1 - opts.vignette * Math.min(1, (ndx * ndx + ndy * ndy) * 0.55);
+          }
           for (let ch = 0; ch < 3; ch++) {
             let val = (
               c00[ch] * (1 - fx) * (1 - fy) + c10[ch] * fx * (1 - fy) +
               c01[ch] * (1 - fx) * fy + c11[ch] * fx * fy);
-            val *= bright;
+            val *= gain;
             if (noise) val += (rand() + rand() + rand() - 1.5) * noise;
             if (ch === 0) r = val; else if (ch === 1) g = val; else b = val;
           }
