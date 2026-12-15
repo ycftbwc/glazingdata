@@ -1,0 +1,1034 @@
+(function () {
+  'use strict';
+  const G = window.Glaze;
+  const P = G.Protocol, M = G.Matrix, Hg = G.Homography;
+  const $ = (id) => document.getElementById(id);
+  const te = new TextEncoder();
+
+  // ---------------- helpers ----------------
+  function fmtBytes(n) {
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(2) + ' MB';
+    return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+  }
+  function fmtRate(bytesPerSec) {
+    if (!bytesPerSec || !isFinite(bytesPerSec)) return '—';
+    return fmtBytes(bytesPerSec) + '/s';
+  }
+  function quickHash(bytes) {
+    let h = 2166136261 >>> 0;
+    const step = Math.max(1, Math.floor(bytes.length / 64));
+    for (let i = 0; i < bytes.length; i += step) {
+      h ^= bytes[i]; h = Math.imul(h, 16777619) >>> 0;
+    }
+    h ^= bytes.length;
+    return h >>> 0;
+  }
+  function sanitizeName(name) {
+    return String(name || 'file').split(/[\\/]/).pop().replace(/[<>:"|?*]+/g, '_') || 'file';
+  }
+
+  // ---------------- tabs & segmented ----------------
+  document.querySelectorAll('.tabs button').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('active', b === btn));
+      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+      $('tab-' + btn.dataset.tab).classList.add('active');
+      if (btn.dataset.tab === 'history') renderHistory();
+    });
+  });
+  function segmented(id, onChange) {
+    const el = $(id);
+    el.querySelectorAll('button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        el.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === btn));
+        onChange(btn.dataset.value);
+      });
+    });
+    return () => el.querySelector('button.active').dataset.value;
+  }
+  const getSendMode = segmented('sendModeSeg', (v) => {
+    $('profileField').style.display = v === 'color' ? '' : 'none';
+    $('eccField').style.display = v === 'color' ? '' : 'none';
+  });
+  const getRecvMode = segmented('recvModeSeg', (v) => {
+    $('lanesField').style.display = v === 'color' ? '' : 'none';
+    $('colorRecvControls').style.display = v === 'color' ? '' : 'none';
+    $('recvHint').textContent = v === 'color'
+      ? 'Point the camera at the sender screen, fill the frame with it, and drag the four corners onto the white screen border if auto-detect is off.'
+      : 'Point the camera at the animated QR codes. QR mode uses fixed error correction on both sides.';
+  });
+
+  // ---------------- history ----------------
+  const HIST_KEY = 'glazingdata.history.v1';
+  function loadHistory() {
+    try { return JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); } catch (e) { return []; }
+  }
+  function saveHistory(h) { localStorage.setItem(HIST_KEY, JSON.stringify(h)); }
+  function addHistory(entry) {
+    const h = loadHistory();
+    h.unshift(Object.assign({ id: Date.now() + '-' + Math.floor(Math.random() * 1e6), ts: Date.now(), favorite: false }, entry));
+    saveHistory(h.slice(0, 200));
+  }
+  function renderHistory() {
+    const list = $('historyList');
+    const favOnly = $('favOnly').checked;
+    const h = loadHistory().filter((e) => !favOnly || e.favorite);
+    list.innerHTML = '';
+    if (!h.length) {
+      list.innerHTML = '<li><span class="grow">No transfers yet.</span></li>';
+      return;
+    }
+    for (const e of h) {
+      const li = document.createElement('li');
+      const when = new Date(e.ts).toLocaleString();
+      li.innerHTML =
+        '<span class="dir ' + e.direction + '">' + (e.direction === 'sent' ? 'SENT' : 'RCVD') + '</span>' +
+        '<span class="grow"><span class="title"></span><span class="sub"></span></span>' +
+        '<button class="iconbtn star" title="Favorite" aria-label="Star">' + (e.favorite ? '★' : '☆') + '</button>' +
+        '<button class="iconbtn del" title="Delete" aria-label="Delete">×</button>';
+      li.querySelector('.title').textContent = e.name || '(transfer)';
+      li.querySelector('.sub').textContent =
+        when + ' · ' + fmtBytes(e.size || 0) + (e.frames ? ' · ' + e.frames + ' frames' : '') +
+        (e.note ? ' · ' + e.note : '');
+      const starBtn = li.querySelector('.star');
+      if (e.favorite) starBtn.classList.add('starred');
+      starBtn.addEventListener('click', () => {
+        const all = loadHistory();
+        const t = all.find((x) => x.id === e.id);
+        if (t) { t.favorite = !t.favorite; saveHistory(all); renderHistory(); }
+      });
+      li.querySelector('.del').addEventListener('click', () => {
+        saveHistory(loadHistory().filter((x) => x.id !== e.id)); renderHistory();
+      });
+      list.appendChild(li);
+    }
+  }
+  $('favOnly').addEventListener('change', renderHistory);
+  $('clearHistoryBtn').addEventListener('click', () => { saveHistory([]); renderHistory(); });
+
+  // ---------------- presets (favorite send profiles) ----------------
+  const PRESET_KEY = 'glazingdata.presets.v1';
+  function loadPresets() {
+    try { return JSON.parse(localStorage.getItem(PRESET_KEY) || '{}'); } catch (e) { return {}; }
+  }
+  function renderPresets() {
+    const sel = $('presetSelect');
+    const presets = loadPresets();
+    sel.innerHTML = '<option value="">— none saved —</option>';
+    for (const name of Object.keys(presets)) {
+      const o = document.createElement('option');
+      o.value = name; o.textContent = name;
+      sel.appendChild(o);
+    }
+  }
+  $('savePresetBtn').addEventListener('click', () => {
+    const name = prompt('Name this favorite profile:');
+    if (!name) return;
+    const presets = loadPresets();
+    presets[name] = {
+      mode: getSendMode(), profile: $('gridProfile').value,
+      lanes: $('sendLanes').value, fps: $('sendFps').value, ecc: $('sendEcc').value,
+    };
+    localStorage.setItem(PRESET_KEY, JSON.stringify(presets));
+    renderPresets();
+    $('presetSelect').value = name;
+  });
+  $('presetSelect').addEventListener('change', () => {
+    const p = loadPresets()[$('presetSelect').value];
+    if (!p) return;
+    const seg = $('sendModeSeg');
+    seg.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.value === p.mode));
+    seg.querySelector('button.active').click();
+    $('gridProfile').value = p.profile;
+    $('sendLanes').value = p.lanes;
+    $('sendFps').value = p.fps;
+    $('sendEcc').value = p.ecc;
+  });
+  $('deletePresetBtn').addEventListener('click', () => {
+    const name = $('presetSelect').value;
+    if (!name) return;
+    const presets = loadPresets();
+    delete presets[name];
+    localStorage.setItem(PRESET_KEY, JSON.stringify(presets));
+    renderPresets();
+  });
+
+  // ---------------- receiver core (shared by camera / QR / simulate) ----------------
+  class ReceiverCore {
+    constructor(onComplete) {
+      this.onComplete = onComplete;
+      this.reset();
+    }
+    reset() {
+      this.decoder = null;
+      this.meta = null;
+      this.sessionId = null;
+      this.accepted = 0;
+      this.rsFixed = 0;
+      this.wireBytes = 0;
+      this.completed = false;
+      this.blob = null;
+      this.firstAt = 0;
+    }
+    feed(wire, nsym) {
+      const un = P.unpackFrame(wire, nsym);
+      if (!un.ok) return { status: 'bad', reason: un.reason };
+      if (!this.decoder || this.sessionId !== un.sessionId ||
+          this.meta.K !== un.K || this.meta.totalLen !== un.totalLen ||
+          this.meta.blockSize !== un.blockSize) {
+        this.decoder = new G.Fountain.FountainDecoder(un.totalLen, un.blockSize, un.K, un.sessionId);
+        this.meta = { K: un.K, totalLen: un.totalLen, blockSize: un.blockSize, flags: un.flags };
+        this.sessionId = un.sessionId;
+        this.accepted = 0; this.rsFixed = 0; this.wireBytes = 0;
+        this.completed = false; this.blob = null; this.firstAt = Date.now();
+      }
+      if (this.completed) return { status: 'dup' };
+      const res = this.decoder.addFrame(un.seq, un.payload);
+      this.rsFixed += un.errorsFixed || 0;
+      if (res.added && !res.duplicate) {
+        this.accepted++;
+        this.wireBytes += wire.length;
+      }
+      if (this.decoder.isComplete()) {
+        this.completed = true;
+        this.blob = this.decoder.assemble();
+        if (this.onComplete) this.onComplete(this.blob, this.meta, this);
+        return { status: 'complete', newlySolved: res.newlySolved };
+      }
+      return { status: res.duplicate ? 'dup' : 'frame', newlySolved: res.newlySolved };
+    }
+    progress() {
+      if (!this.decoder) return 0;
+      return this.decoder.solvedCount / Math.max(1, this.decoder.K);
+    }
+  }
+
+  // ---------------- sender ----------------
+  let sendFiles = []; // {name,type,size,file}
+  function renderSendList() {
+    const ul = $('sendFileList');
+    ul.innerHTML = '';
+    let total = 0;
+    sendFiles.forEach((f, i) => {
+      total += f.size;
+      const li = document.createElement('li');
+      li.innerHTML = '<span class="fname"></span><span class="meta"></span><button class="rm" title="Remove">×</button>';
+      li.querySelector('.fname').textContent = f.name;
+      li.querySelector('.meta').textContent = fmtBytes(f.size);
+      li.querySelector('.rm').addEventListener('click', () => { sendFiles.splice(i, 1); renderSendList(); });
+      ul.appendChild(li);
+    });
+    const textLen = te.encode($('textMessage').value).length;
+    $('sendTotal').textContent =
+      (sendFiles.length ? sendFiles.length + ' file(s), ' + fmtBytes(total) : 'No files yet.') +
+      (textLen ? '  ·  text message ' + fmtBytes(textLen) : '');
+  }
+  function addFileObjects(fileList) {
+    for (const f of fileList) {
+      sendFiles.push({ name: f.webkitRelativePath || f.name, type: f.type || 'application/octet-stream', size: f.size, file: f });
+    }
+    renderSendList();
+  }
+  $('textMessage').addEventListener('input', renderSendList);
+  const dz = $('dropzone');
+  dz.addEventListener('click', () => $('fileInput').click());
+  dz.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('fileInput').click(); } });
+  $('fileInput').addEventListener('change', (e) => { addFileObjects(e.target.files); e.target.value = ''; });
+  $('folderInput').addEventListener('change', (e) => { addFileObjects(e.target.files); e.target.value = ''; });
+  $('pickFolderBtn').addEventListener('click', () => $('folderInput').click());
+  ['dragenter', 'dragover'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add('dragging'); }));
+  ['dragleave', 'drop'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove('dragging'); }));
+  dz.addEventListener('drop', (e) => { if (e.dataTransfer.files.length) addFileObjects(e.dataTransfer.files); });
+  $('demoTextBtn').addEventListener('click', () => {
+    $('textMessage').value =
+      'Hello from GlazingData! This message crossed the room as light.\n' +
+      'Fountain codes mean dropped frames do not matter — keep watching until the receiver says complete.';
+    renderSendList();
+    $('textMessage').focus();
+  });
+
+  const sendState = {
+    running: false, paused: false, timer: null, statsTimer: null,
+    session: null, encoder: null, profile: null, nsym: 24, lanes: 1,
+    mode: 'color', fps: 30, loop: true, seqBase: 0, ticks: 0,
+    wireBytesTotal: 0, startedAt: 0, wakeLock: null, targetSeq: Infinity,
+  };
+
+  async function buildSession(fileEntries, opts) {
+    const filesData = [];
+    for (const f of fileEntries) {
+      filesData.push({ name: f.name, type: f.type, data: f.data });
+    }
+    const prepared = await P.prepareBlob(filesData, {
+      pin: opts.pin || null,
+      compress: opts.compress,
+      kind: opts.kind,
+      textPreview: opts.kind === 'text' ? new TextDecoder().decode(fileEntries[0].data) : undefined,
+    });
+    const blockSize = opts.blockSize;
+    const session = {
+      sessionId: P.randomSessionId(),
+      totalLen: prepared.blob.length,
+      blockSize,
+      K: Math.max(1, Math.ceil(prepared.blob.length / blockSize)),
+      flags: prepared.flags,
+    };
+    return { prepared, session, encoder: new G.Fountain.FountainEncoder(prepared.blob, blockSize, session.sessionId) };
+  }
+
+  function sizeSendCanvas() {
+    const stage = $('sendStage');
+    const canvas = $('sendCanvas');
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(320, stage.clientWidth), h = Math.max(240, stage.clientHeight);
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+
+  function drawColorTick() {
+    const canvas = $('sendCanvas');
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width, H = canvas.height;
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+    const laneW = W / sendState.lanes;
+    let tickWire = 0;
+    for (let lane = 0; lane < sendState.lanes; lane++) {
+      const seq = sendState.seqBase + lane;
+      const fr = sendState.encoder.encodeFrame(seq);
+      const wire = P.packFrame(sendState.session, seq, fr.payload, sendState.nsym);
+      tickWire += wire.length;
+      const strip = P.stripEncode({
+        gridW: sendState.profile.gridW, gridH: sendState.profile.gridH,
+        nsym: sendState.nsym, frameLen: wire.length, mode: 0,
+      });
+      M.renderLaneCtx(ctx, lane * laneW, 0, laneW, H, wire, sendState.profile, strip);
+    }
+    sendState.wireBytesTotal += tickWire;
+    sendState.seqBase += sendState.lanes;
+    sendState.ticks++;
+  }
+
+  function drawQrTick() {
+    const canvas = $('sendCanvas');
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width, H = canvas.height;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, W, H);
+    const tile = Math.min(W / sendState.lanes, H);
+    let tickWire = 0;
+    for (let lane = 0; lane < sendState.lanes; lane++) {
+      const seq = sendState.seqBase + lane;
+      const fr = sendState.encoder.encodeFrame(seq);
+      const wire = P.packFrame(sendState.session, seq, fr.payload, sendState.nsym);
+      tickWire += wire.length;
+      let bin = '';
+      for (let i = 0; i < wire.length; i += 4096) {
+        bin += String.fromCharCode.apply(null, wire.subarray(i, i + 4096));
+      }
+      const qr = qrcode(0, 'M');
+      qr.addData(bin, 'Byte');
+      qr.make();
+      const count = qr.getModuleCount();
+      const cell = tile / count;
+      const ox = lane * (W / sendState.lanes) + (W / sendState.lanes - tile) / 2;
+      const oy = (H - tile) / 2;
+      ctx.fillStyle = '#000';
+      for (let r = 0; r < count; r++) {
+        for (let c = 0; c < count; c++) {
+          if (qr.isDark(r, c)) ctx.fillRect(ox + c * cell, oy + r * cell, cell + 0.5, cell + 0.5);
+        }
+      }
+    }
+    sendState.wireBytesTotal += tickWire;
+    sendState.seqBase += sendState.lanes;
+    sendState.ticks++;
+  }
+
+  function sendTick() {
+    if (!sendState.running || sendState.paused) return;
+    if (!sendState.loop && sendState.seqBase >= sendState.targetSeq) {
+      pauseSender(true);
+      $('sendStageTitle').textContent = 'Stream finished (loop off) — resume if the receiver needs more';
+      return;
+    }
+    if (sendState.mode === 'color') drawColorTick(); else drawQrTick();
+  }
+
+  function updateSendStats() {
+    if (!sendState.running && !sendState.session) return;
+    const elapsed = Math.max(1, (Date.now() - sendState.startedAt) / 1000);
+    $('statFrames').textContent = String(sendState.ticks * sendState.lanes);
+    $('statRate').textContent = fmtRate(sendState.wireBytesTotal / elapsed);
+    const K = sendState.session ? sendState.session.K : 1;
+    $('statSeq').textContent = sendState.seqBase + ' / ~' + Math.round(K * 1.3);
+    $('sendProgressBar').style.width = Math.min(100, (sendState.seqBase / (K * 1.3)) * 100) + '%';
+  }
+
+  function pauseSender(finished) {
+    sendState.paused = true;
+    $('pauseSendBtn').textContent = 'Resume';
+    if (sendState.timer) { clearInterval(sendState.timer); sendState.timer = null; }
+  }
+  function resumeSender() {
+    if (!sendState.session) return;
+    sendState.paused = false;
+    $('pauseSendBtn').textContent = 'Pause';
+    if (sendState.wakeLock === null) requestWakeLock();
+    if (sendState.timer) clearInterval(sendState.timer);
+    sendState.timer = setInterval(sendTick, 1000 / sendState.fps);
+    sendTick();
+  }
+  async function requestWakeLock() {
+    try {
+      if ('wakeLock' in navigator) {
+        sendState.wakeLock = await navigator.wakeLock.request('screen');
+      }
+    } catch (e) { /* unsupported / denied */ }
+  }
+  function releaseWakeLock() {
+    try { if (sendState.wakeLock && sendState.wakeLock.release) sendState.wakeLock.release(); } catch (e) {}
+    sendState.wakeLock = null;
+  }
+  function stopSender() {
+    sendState.running = false;
+    sendState.paused = false;
+    if (sendState.timer) clearInterval(sendState.timer);
+    if (sendState.statsTimer) clearInterval(sendState.statsTimer);
+    sendState.timer = null; sendState.statsTimer = null;
+    releaseWakeLock();
+    $('sendStageWrap').hidden = true;
+    $('startSendBtn').disabled = false;
+  }
+
+  $('startSendBtn').addEventListener('click', async () => {
+    const text = $('textMessage').value;
+    const entries = [];
+    for (const f of sendFiles) {
+      const data = new Uint8Array(await f.file.arrayBuffer());
+      entries.push({ name: f.name, type: f.type, size: f.size, data });
+    }
+    let kind = 'files';
+    if (text.trim()) {
+      entries.push({ name: 'message.txt', type: 'text/plain', size: te.encode(text).length, data: te.encode(text) });
+      if (sendFiles.length === 0) kind = 'text';
+    }
+    if (!entries.length) { alert('Choose at least one file or type a text message.'); return; }
+
+    const mode = getSendMode();
+    const lanes = parseInt($('sendLanes').value, 10);
+    const fps = parseInt($('sendFps').value, 10);
+    const profile = M.PROFILES[$('gridProfile').value];
+    const nsym = mode === 'qr' ? 24 : parseInt($('sendEcc').value, 10);
+    const cap = mode === 'qr' ? 1100 : M.capacityBytes(profile);
+    const blockSize = P.framePayloadCapacity(cap, nsym);
+    if (blockSize <= 0) { alert('Frame too small for this error correction level.'); return; }
+    if (mode === 'qr' && typeof qrcode === 'undefined') {
+      alert('QR encoder library failed to load. Check your connection or use Color matrix mode.');
+      return;
+    }
+
+    $('startSendBtn').disabled = true;
+    $('startSendBtn').textContent = 'Preparing…';
+    let built;
+    try {
+      built = await buildSession(entries, {
+        pin: $('sendPin').value.trim() || null,
+        compress: $('sendCompress').checked,
+        kind, blockSize,
+      });
+    } catch (e) {
+      $('startSendBtn').disabled = false;
+      $('startSendBtn').textContent = 'Start sending';
+      alert('Could not prepare transfer: ' + e.message);
+      return;
+    }
+    $('startSendBtn').textContent = 'Start sending';
+
+    Object.assign(sendState, {
+      running: true, paused: false, session: built.session, encoder: built.encoder,
+      profile, nsym, lanes, mode, fps,
+      loop: $('sendLoop').checked,
+      seqBase: 0, ticks: 0, wireBytesTotal: 0, startedAt: Date.now(),
+      targetSeq: built.session.K + Math.ceil(built.session.K * 0.4) + 20,
+    });
+    $('sendStageWrap').hidden = false;
+    $('sendStageWrap').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    $('sendStageTitle').textContent =
+      (mode === 'color' ? 'Color matrix' : 'Animated QR') + ' · ' +
+      entries.map((e) => e.name.split('/').pop()).slice(0, 3).join(', ') +
+      (entries.length > 3 ? ' +' + (entries.length - 3) + ' more' : '');
+    $('sendSessionLine').textContent =
+      'Session ' + built.session.sessionId.toString(16).padStart(8, '0') +
+      ' · ' + fmtBytes(entries.reduce((a, e) => a + e.size, 0)) +
+      ' · ' + built.session.K + ' blocks · ' + lanes + ' lane(s) · ' + fps + ' fps' +
+      (built.session.flags & P.FLAG_ENCRYPTED ? ' · encrypted' : '') +
+      (built.session.flags & P.FLAG_COMPRESSED ? ' · compressed' : '');
+    sizeSendCanvas();
+    requestWakeLock();
+    if (sendState.timer) clearInterval(sendState.timer);
+    sendState.timer = setInterval(sendTick, 1000 / fps);
+    sendTick();
+    if (sendState.statsTimer) clearInterval(sendState.statsTimer);
+    sendState.statsTimer = setInterval(updateSendStats, 250);
+    updateSendStats();
+    addHistory({
+      direction: 'sent', kind, name: entries[0].name,
+      size: entries.reduce((a, e) => a + e.size, 0),
+      note: mode + ' · ' + lanes + ' lane(s)',
+    });
+  });
+  $('pauseSendBtn').addEventListener('click', () => {
+    if (sendState.paused) resumeSender(); else pauseSender(false);
+  });
+  $('stopSendBtn').addEventListener('click', stopSender);
+  $('fullscreenBtn').addEventListener('click', () => {
+    const el = $('sendStage');
+    if (document.fullscreenElement) document.exitFullscreen();
+    else if (el.requestFullscreen) el.requestFullscreen();
+  });
+  document.addEventListener('fullscreenchange', () => { if (sendState.session) sizeSendCanvas(); });
+  window.addEventListener('resize', () => { if (sendState.session && sendState.running) sizeSendCanvas(); });
+
+  // ---------------- camera receiver ----------------
+  const recvState = {
+    core: null, stream: null, timer: null, tick: 0,
+    corners: [[0.08, 0.08], [0.92, 0.08], [0.92, 0.92], [0.08, 0.92]],
+    userDragged: false, dragging: -1, lastHashByLane: {},
+    pendingBlob: null, pendingMeta: null, received: null,
+    processCanvas: document.createElement('canvas'),
+    startedAt: 0, rateSamples: [],
+  };
+  recvState.core = new ReceiverCore(onReceiveComplete);
+
+  function setRecvStatus(msg) { $('recvStatus').textContent = msg; }
+  function updateRecvStats() {
+    const core = recvState.core;
+    $('rStatAccepted').textContent = String(core.accepted);
+    $('rStatRs').textContent = String(core.rsFixed);
+    if (core.decoder) {
+      $('rStatSolved').textContent = core.decoder.solvedCount + ' / ' + core.decoder.K;
+    } else {
+      $('rStatSolved').textContent = '—';
+    }
+    $('recvProgressBar').style.width = (core.progress() * 100).toFixed(1) + '%';
+    // Rate from wire bytes over elapsed since first frame.
+    if (core.firstAt && core.wireBytes > 0) {
+      const sec = Math.max(1, (Date.now() - core.firstAt) / 1000);
+      $('rStatRate').textContent = fmtRate(core.wireBytes / sec);
+    }
+  }
+
+  function contentRect() {
+    const video = $('camVideo');
+    const rect = video.getBoundingClientRect();
+    const iw = video.videoWidth || 4, ih = video.videoHeight || 3;
+    const scale = Math.min(rect.width / iw, rect.height / ih);
+    const cw = iw * scale, ch = ih * scale;
+    return {
+      x: rect.left + (rect.width - cw) / 2,
+      y: rect.top + (rect.height - ch) / 2,
+      w: cw, h: ch,
+    };
+  }
+  function drawOverlay() {
+    const overlay = $('camOverlay');
+    const wrap = overlay.parentElement.getBoundingClientRect();
+    if (overlay.width !== Math.round(wrap.width)) overlay.width = Math.round(wrap.width);
+    if (overlay.height !== Math.round(wrap.height)) overlay.height = Math.round(wrap.height);
+    const ctx = overlay.getContext('2d');
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    const cr = contentRect();
+    const wr = overlay.getBoundingClientRect();
+    const ox = cr.x - wr.left, oy = cr.y - wr.top;
+    const pts = recvState.corners.map((c) => [ox + c[0] * cr.w, oy + c[1] * cr.h]);
+    ctx.strokeStyle = '#3fb950';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    pts.forEach((p, i) => { if (i === 0) ctx.moveTo(p[0], p[1]); else ctx.lineTo(p[0], p[1]); });
+    ctx.closePath();
+    ctx.stroke();
+    pts.forEach((p, i) => {
+      ctx.fillStyle = i === recvState.dragging ? '#d29922' : '#3fb950';
+      ctx.beginPath(); ctx.arc(p[0], p[1], 11, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#000';
+      ctx.font = 'bold 12px system-ui';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(String(i + 1), p[0], p[1]);
+    });
+  }
+
+  function overlayPointer(e) {
+    const cr = contentRect();
+    return [
+      Math.max(0, Math.min(1, (e.clientX - cr.x) / cr.w)),
+      Math.max(0, Math.min(1, (e.clientY - cr.y) / cr.h)),
+    ];
+  }
+  const overlayEl = $('camOverlay');
+  overlayEl.addEventListener('pointerdown', (e) => {
+    const p = overlayPointer(e);
+    let best = -1, bd = 1e9;
+    recvState.corners.forEach((c, i) => {
+      const d = (c[0] - p[0]) ** 2 + (c[1] - p[1]) ** 2;
+      if (d < bd) { bd = d; best = i; }
+    });
+    if (bd < 0.02) {
+      recvState.dragging = best;
+      recvState.userDragged = true;
+      overlayEl.setPointerCapture(e.pointerId);
+    }
+  });
+  overlayEl.addEventListener('pointermove', (e) => {
+    if (recvState.dragging < 0) return;
+    recvState.corners[recvState.dragging] = overlayPointer(e);
+    drawOverlay();
+  });
+  const endDrag = () => { recvState.dragging = -1; drawOverlay(); };
+  overlayEl.addEventListener('pointerup', endDrag);
+  overlayEl.addEventListener('pointercancel', endDrag);
+
+  $('confThreshold').addEventListener('input', (e) => {
+    $('confOut').textContent = e.target.value + '%';
+  });
+
+  async function listCameras() {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const sel = $('cameraSelect');
+      const cams = devices.filter((d) => d.kind === 'videoinput');
+      const cur = sel.value;
+      sel.innerHTML = '';
+      cams.forEach((d, i) => {
+        const o = document.createElement('option');
+        o.value = d.deviceId;
+        o.textContent = d.label || ('Camera ' + (i + 1));
+        sel.appendChild(o);
+      });
+      if (!cams.length) sel.innerHTML = '<option value="">(default camera)</option>';
+      if (cur) sel.value = cur;
+    } catch (e) { /* enumerate may need permission first */ }
+  }
+
+  async function startCamera() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setRecvStatus('Camera API not available in this browser/context. Use HTTPS or localhost.');
+      return;
+    }
+    const deviceId = $('cameraSelect').value;
+    const constraints = {
+      audio: false,
+      video: deviceId
+        ? { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+        : { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+    };
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      stopCameraTracks();
+      recvState.stream = stream;
+      const video = $('camVideo');
+      video.srcObject = stream;
+      await video.play();
+      await listCameras();
+      $('startCamBtn').disabled = true;
+      $('stopCamBtn').disabled = false;
+      recvState.startedAt = Date.now();
+      setRecvStatus('Camera running — point it at the sender screen.');
+      if (recvState.timer) clearInterval(recvState.timer);
+      recvState.timer = setInterval(processCameraFrame, 85);
+      drawOverlay();
+    } catch (err) {
+      setRecvStatus('Camera error: ' + err.message);
+    }
+  }
+  function stopCameraTracks() {
+    if (recvState.stream) {
+      recvState.stream.getTracks().forEach((t) => t.stop());
+      recvState.stream = null;
+    }
+  }
+  function stopCamera() {
+    if (recvState.timer) clearInterval(recvState.timer);
+    recvState.timer = null;
+    stopCameraTracks();
+    $('camVideo').srcObject = null;
+    $('startCamBtn').disabled = false;
+    $('stopCamBtn').disabled = true;
+    recvState.lastHashByLane = {};
+    drawOverlay();
+  }
+  $('startCamBtn').addEventListener('click', startCamera);
+  $('stopCamBtn').addEventListener('click', stopCamera);
+  $('cameraSelect').addEventListener('change', () => { if (recvState.stream) startCamera(); });
+  $('resetRecvBtn').addEventListener('click', () => {
+    recvState.core.reset();
+    recvState.lastHashByLane = {};
+    recvState.pendingBlob = null;
+    recvState.received = null;
+    $('recvFileList').innerHTML = '';
+    $('recvTextBox').hidden = true;
+    $('downloadAllBtn').hidden = true;
+    $('saveFolderBtn').hidden = true;
+    $('recvVerifyLine').textContent = '';
+    setRecvStatus('Reception reset.');
+    updateRecvStats();
+  });
+
+  function drawRectified(sampled) {
+    const canvas = $('rectPreview');
+    const strip = sampled.strip;
+    const W = strip.gridW, H = strip.gridH;
+    canvas.width = W * 3; canvas.height = H * 3;
+    const ctx = canvas.getContext('2d');
+    for (let idx = 0; idx < W * H; idx++) {
+      const byte = sampled.bytes[idx >> 1] || 0;
+      const nib = (idx & 1) === 0 ? byte >> 4 : byte & 15;
+      ctx.fillStyle = M.PALETTE_CSS[nib];
+      ctx.fillRect((idx % W) * 3, Math.floor(idx / W) * 3, 3, 3);
+    }
+  }
+
+  function processCameraFrame() {
+    const video = $('camVideo');
+    if (!video || video.readyState < 2 || !video.videoWidth) return;
+    const mode = getRecvMode();
+    const proc = recvState.processCanvas;
+    const pw = 800;
+    const ph = Math.round(pw * video.videoHeight / video.videoWidth);
+    if (proc.width !== pw || proc.height !== ph) { proc.width = pw; proc.height = ph; }
+    const pctx = proc.getContext('2d', { willReadFrequently: true });
+    pctx.drawImage(video, 0, 0, pw, ph);
+    let img;
+    try { img = pctx.getImageData(0, 0, pw, ph); } catch (e) { return; }
+    recvState.tick++;
+
+    // Auto corners periodically until the user drags.
+    if (mode === 'color' && $('autoCorners').checked && !recvState.userDragged && recvState.tick % 5 === 0) {
+      const det = Hg.autoDetectQuad(img);
+      if (det) {
+        recvState.corners = det.map((p) => [p[0] / pw, p[1] / ph]);
+      }
+    }
+    drawOverlay();
+
+    if (recvState.core.completed) return;
+
+    if (mode === 'qr') {
+      if (typeof jsQR === 'undefined') { setRecvStatus('QR decoder library failed to load.'); return; }
+      const res = jsQR(img.data, pw, ph, { inversionAttempts: 'attemptBoth' });
+      if (!res || !res.binaryData) return;
+      const wire = new Uint8Array(res.binaryData);
+      const h = quickHash(wire);
+      if (recvState.lastHashByLane.qr === h) return;
+      recvState.lastHashByLane.qr = h;
+      const r = recvState.core.feed(wire, 24);
+      if (r.status === 'bad') setRecvStatus('QR frame rejected (' + r.reason + ') — keep holding steady.');
+      else if (r.status === 'frame') setRecvStatus('Receiving QR frames… ' + Math.round(recvState.core.progress() * 100) + '%');
+      updateRecvStats();
+      return;
+    }
+
+    // Color mode
+    const quadPx = recvState.corners.map((c) => [c[0] * pw, c[1] * ph]);
+    const lanes = parseInt($('recvLanes').value, 10);
+    const thr = parseInt($('confThreshold').value, 10) / 100;
+    let anyOk = false;
+    for (let lane = 0; lane < lanes; lane++) {
+      const laneQuad = Hg.splitQuad(quadPx, lanes, lane);
+      if (!laneQuad) continue;
+      const sampled = M.sampleLane(img, laneQuad);
+      if (!sampled.ok) continue;
+      anyOk = true;
+      if (lane === 0) drawRectified(sampled);
+      if (sampled.lowConfFrac > thr) {
+        setRecvStatus('Frame too blurry/misaligned (' + Math.round(sampled.lowConfFrac * 100) + '% uncertain cells) — holding still…');
+        continue;
+      }
+      const wire = sampled.bytes.slice(0, sampled.strip.frameLen);
+      const h = quickHash(wire);
+      if (recvState.lastHashByLane[lane] === h) continue;
+      recvState.lastHashByLane[lane] = h;
+      const r = recvState.core.feed(wire, sampled.strip.nsym);
+      if (r.status === 'bad') {
+        setRecvStatus('Frame rejected (' + r.reason + ') — align corners carefully and hold steady.');
+      } else if (r.status === 'frame' || r.status === 'complete') {
+        setRecvStatus('Receiving… ' + Math.round(recvState.core.progress() * 100) + '% of blocks solved');
+      }
+      if (recvState.core.completed) break;
+    }
+    if (!anyOk && recvState.tick % 10 === 0) {
+      setRecvStatus('No color frame found yet — check corners / lanes / grid alignment.');
+    }
+    updateRecvStats();
+  }
+
+  async function onReceiveComplete(blob, meta, core) {
+    recvState.pendingBlob = blob;
+    recvState.pendingMeta = meta;
+    setRecvStatus('All blocks received — decrypting & verifying…');
+    await openReceived(blob, meta, $('recvPin').value.trim() || '');
+  }
+
+  async function openReceived(blob, meta, pin) {
+    try {
+      const opened = await P.openBlob(blob, meta.flags, pin || null);
+      recvState.received = opened;
+      renderReceived(opened, meta, coreUnusedDuration());
+      setRecvStatus('Transfer complete.');
+    } catch (e) {
+      setRecvStatus(e.message + ' — enter the correct PIN and press “Unlock with PIN”.');
+      showUnlockButton(blob, meta);
+    }
+  }
+  function coreUnusedDuration() {
+    const core = recvState.core;
+    return core.firstAt ? (Date.now() - core.firstAt) : 0;
+  }
+  function showUnlockButton(blob, meta) {
+    let btn = $('unlockBtn');
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.id = 'unlockBtn';
+      btn.className = 'btn primary';
+      btn.type = 'button';
+      btn.textContent = 'Unlock with PIN';
+      $('downloadAllBtn').parentElement.insertBefore(btn, $('downloadAllBtn'));
+      btn.addEventListener('click', () => openReceived(blob, meta, $('recvPin').value.trim() || ''));
+    }
+    btn.hidden = false;
+  }
+  $('recvPin').addEventListener('change', () => {
+    if (recvState.pendingBlob && !recvState.received) {
+      openReceived(recvState.pendingBlob, recvState.pendingMeta, $('recvPin').value.trim() || '');
+    }
+  });
+
+  function renderReceived(opened, meta, durationMs) {
+    const ul = $('recvFileList');
+    ul.innerHTML = '';
+    let allOk = true;
+    opened.files.forEach((f) => {
+      if (!f.shaOk) allOk = false;
+      const li = document.createElement('li');
+      const dl = document.createElement('button');
+      dl.className = 'btn secondary';
+      dl.type = 'button';
+      dl.textContent = 'Save';
+      dl.addEventListener('click', () => downloadFile(f));
+      li.innerHTML = '<span class="fname"></span><span class="meta"></span>' +
+        '<span class="' + (f.shaOk ? 'badge-ok' : 'badge-bad') + '">' + (f.shaOk ? '✓ SHA-256' : '✗ HASH MISMATCH') + '</span>';
+      li.querySelector('.fname').textContent = sanitizeName(f.name);
+      li.querySelector('.meta').textContent = fmtBytes(f.data.length);
+      li.appendChild(dl);
+      ul.appendChild(li);
+    });
+    const unlockBtn = $('unlockBtn');
+    if (unlockBtn) unlockBtn.hidden = true;
+    $('downloadAllBtn').hidden = opened.files.length === 0;
+    $('saveFolderBtn').hidden = !opened.files.length;
+    $('recvVerifyLine').textContent =
+      opened.files.length + ' file(s) · ' +
+      (allOk ? 'all SHA-256 hashes verified' : 'WARNING: some hashes mismatch') +
+      (durationMs ? ' · ' + (durationMs / 1000).toFixed(1) + 's reception' : '');
+    // Text preview
+    const isText = opened.manifest.kind === 'text' ||
+      (opened.files.length === 1 && /^text\//.test(opened.files[0].type || ''));
+    if (isText && opened.files.length) {
+      $('recvText').value = new TextDecoder().decode(opened.files[0].data);
+      $('recvTextBox').hidden = false;
+    } else {
+      $('recvTextBox').hidden = true;
+    }
+    addHistory({
+      direction: 'received',
+      kind: opened.manifest.kind || 'files',
+      name: opened.files.length ? opened.files[0].name : '(transfer)',
+      size: opened.files.reduce((a, f) => a + f.data.length, 0),
+      frames: recvState.core.accepted,
+      note: allOk ? 'verified' : 'HASH MISMATCH',
+    });
+  }
+
+  function downloadFile(f) {
+    const url = URL.createObjectURL(new Blob([f.data], { type: f.type || 'application/octet-stream' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = sanitizeName(f.name);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+  $('downloadAllBtn').addEventListener('click', async () => {
+    if (!recvState.received) return;
+    for (const f of recvState.received.files) {
+      downloadFile(f);
+      await new Promise((r) => setTimeout(r, 350));
+    }
+  });
+  $('saveFolderBtn').addEventListener('click', async () => {
+    if (!recvState.received) return;
+    if (!window.showDirectoryPicker) {
+      alert('Folder saving is not supported in this browser — use “Download all”.');
+      return;
+    }
+    try {
+      const dir = await window.showDirectoryPicker();
+      for (const f of recvState.received.files) {
+        const name = sanitizeName(f.name);
+        const handle = await dir.getFileHandle(name, { create: true });
+        const writable = await handle.createWritable();
+        await writable.write(new Blob([f.data], { type: f.type || 'application/octet-stream' }));
+        await writable.close();
+      }
+      setRecvStatus('Saved to chosen folder.');
+    } catch (e) {
+      if (e.name !== 'AbortError') setRecvStatus('Folder save failed: ' + e.message);
+    }
+  });
+  $('copyRecvTextBtn').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('recvText').value);
+      setRecvStatus('Text copied to clipboard.');
+    } catch (e) { setRecvStatus('Copy failed: ' + e.message); }
+  });
+
+  // ---------------- simulator ----------------
+  const simState = {
+    timer: null, core: null, encoder: null, session: null, profile: null,
+    lanes: 1, nsym: 24, seqBase: 0, fed: 0, decoded: 0, startedAt: 0,
+  };
+  $('simFps').addEventListener('input', (e) => { $('simFpsOut').textContent = e.target.value; });
+  $('simNoise').addEventListener('input', (e) => { $('simNoiseOut').textContent = e.target.value; });
+  $('simBright').addEventListener('input', (e) => { $('simBrightOut').textContent = (e.target.value / 100).toFixed(2); });
+
+  function combineLaneImages(images) {
+    const w = images.reduce((a, im) => a + im.width, 0);
+    const h = Math.max.apply(null, images.map((i) => i.height));
+    const out = { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+    let ox = 0;
+    for (const im of images) {
+      for (let y = 0; y < im.height; y++) {
+        out.data.set(im.data.subarray(y * im.width * 4, (y + 1) * im.width * 4), (y * w + ox) * 4);
+      }
+      ox += im.width;
+    }
+    return out;
+  }
+
+  async function runSimulator() {
+    stopSimulator();
+    const profile = M.PROFILES[$('simProfile').value];
+    const lanes = parseInt($('simLanes').value, 10);
+    const fps = parseInt($('simFps').value, 10);
+    const nsym = 24;
+    const cap = M.capacityBytes(profile);
+    const blockSize = P.framePayloadCapacity(cap, nsym);
+    const text = $('simText').value || 'GlazingData simulation payload. '.repeat(4);
+    const built = await buildSession(
+      [{ name: 'message.txt', type: 'text/plain', size: te.encode(text).length, data: te.encode(text) }],
+      { pin: null, compress: true, kind: 'text', blockSize });
+    simState.encoder = built.encoder;
+    simState.session = built.session;
+    simState.profile = profile;
+    simState.lanes = lanes;
+    simState.nsym = nsym;
+    simState.seqBase = 0;
+    simState.fed = 0;
+    simState.decoded = 0;
+    simState.startedAt = Date.now();
+    simState.core = new ReceiverCore(async (blob, meta) => {
+      const opened = await P.openBlob(blob, meta.flags, null);
+      $('simOutText').value = opened.files.length ? new TextDecoder().decode(opened.files[0].data) : '';
+      const sec = Math.max(0.1, (Date.now() - simState.startedAt) / 1000);
+      $('simStatus').textContent =
+        'Loopback complete in ' + sec.toFixed(1) + 's — ' + simState.fed + ' frames fed, ' +
+        simState.decoded + ' decoded (' + Math.round(simState.decoded / Math.max(1, simState.fed) * 100) + '%)' +
+        (opened.files[0] && opened.files[0].shaOk ? ' · SHA-256 verified' : '');
+      $('simProgressBar').style.width = '100%';
+      stopSimulator(false);
+    });
+    $('simStatus').textContent = 'Simulating camera at ' + fps + ' fps…';
+    $('simOutText').value = '';
+    $('simProgressBar').style.width = '0%';
+    $('runSimBtn').hidden = true;
+    $('stopSimBtn').hidden = false;
+
+    const camW = 440, camH = 330;
+    const quad = [[36, 26], [404, 40], [392, 304], [48, 316]];
+    const simCanvas = $('simCanvas');
+    simCanvas.width = camW; simCanvas.height = camH;
+    const sctx = simCanvas.getContext('2d');
+
+    const tick = () => {
+      if (!simState.core || simState.core.completed) return;
+      const maxSeq = simState.session.K * 6 + 600;
+      if (simState.seqBase > maxSeq) {
+        $('simStatus').textContent = 'Failed to decode — try lower noise / bigger grid.';
+        stopSimulator(false);
+        return;
+      }
+      const laneImgs = [];
+      const wires = [];
+      for (let lane = 0; lane < lanes; lane++) {
+        const seq = simState.seqBase + lane;
+        const fr = simState.encoder.encodeFrame(seq);
+        const wire = P.packFrame(simState.session, seq, fr.payload, nsym);
+        wires.push(wire);
+        const strip = P.stripEncode({ gridW: profile.gridW, gridH: profile.gridH, nsym, frameLen: wire.length, mode: 0 });
+        laneImgs.push(M.rasterizeLane(440, 330, wire, profile, strip));
+      }
+      const src = lanes === 1 ? laneImgs[0] : combineLaneImages(laneImgs);
+      const noise = parseInt($('simNoise').value, 10);
+      const bright = parseInt($('simBright').value, 10) / 100;
+      const cam = Hg.simulateCamera(src, quad, camW, camH, {
+        noise, brightness: bright, seed: (simState.seqBase * 7919 + 13) >>> 0,
+      });
+      // Draw simulated camera view.
+      const imgData = new ImageData(new Uint8ClampedArray(cam.data), camW, camH);
+      sctx.putImageData(imgData, 0, 0);
+      simState.fed += lanes;
+      for (let lane = 0; lane < lanes; lane++) {
+        const laneQuad = Hg.splitQuad(quad, lanes, lane);
+        const sampled = M.sampleLane(cam, laneQuad);
+        if (!sampled.ok) continue;
+        simState.decoded++;
+        simState.core.feed(sampled.bytes.slice(0, sampled.strip.frameLen), sampled.strip.nsym);
+        if (simState.core.completed) break;
+      }
+      simState.seqBase += lanes;
+      $('simStatFrames').textContent = String(simState.fed);
+      $('simStatOk').textContent = String(simState.decoded);
+      const sec = Math.max(0.1, (Date.now() - simState.startedAt) / 1000);
+      $('simStatRate').textContent = fmtRate(simState.core.wireBytes / sec);
+      $('simProgressBar').style.width = (simState.core.progress() * 100).toFixed(1) + '%';
+      if (!simState.core.completed) {
+        $('simStatus').textContent = 'Simulating… ' + Math.round(simState.core.progress() * 100) + '% decoded';
+      }
+    };
+    simState.timer = setInterval(tick, 1000 / fps);
+    tick();
+  }
+  function stopSimulator(resetButton = true) {
+    if (simState.timer) clearInterval(simState.timer);
+    simState.timer = null;
+    $('runSimBtn').hidden = false;
+    $('stopSimBtn').hidden = true;
+    if (resetButton) $('simStatus').textContent = 'Stopped.';
+  }
+  $('runSimBtn').addEventListener('click', runSimulator);
+  $('stopSimBtn').addEventListener('click', () => stopSimulator(true));
+
+  // ---------------- init ----------------
+  renderSendList();
+  renderPresets();
+  renderHistory();
+  updateRecvStats();
+  drawOverlay();
+  window.addEventListener('resize', drawOverlay);
+  if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+    navigator.mediaDevices.enumerateDevices().then(listCameras).catch(() => {});
+  }
+})();
