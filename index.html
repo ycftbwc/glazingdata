@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>GlazingData — send files screen-to-camera</title>
+<meta name="description" content="LocalSend-style file transfer by light: a screen shows fast color-matrix codes, a camera reads them. No network, account, or cable.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+    <div>
+      <h1>GlazingData</h1>
+      <p>Files by light — screen to camera, no network.</p>
+    </div>
+  </div>
+  <nav class="tabs" role="tablist" aria-label="Main sections">
+    <button role="tab" data-tab="send" class="active">Send</button>
+    <button role="tab" data-tab="receive">Receive</button>
+    <button role="tab" data-tab="simulate">Simulate</button>
+    <button role="tab" data-tab="history">History</button>
+  </nav>
+</header>
+
+<main>
+  <!-- ============================== SEND ============================== -->
+  <section id="tab-send" class="tab-panel active">
+    <div class="grid2">
+      <div class="card">
+        <h2>1 · Choose what to send</h2>
+        <div id="dropzone" class="dropzone" tabindex="0">
+          <p><strong>Drop files here</strong> or click to browse</p>
+          <p class="hint">Multiple files, a whole folder, or a text message.</p>
+          <input id="fileInput" type="file" multiple hidden>
+          <input id="folderInput" type="file" webkitdirectory directory multiple hidden>
+        </div>
+        <div class="row gap">
+          <button id="pickFolderBtn" class="btn secondary" type="button">Choose folder</button>
+          <button id="demoTextBtn" class="btn secondary" type="button">Load demo text</button>
+        </div>
+        <label class="field">
+          <span>Text message (sent as a file)</span>
+          <textarea id="textMessage" rows="3" placeholder="Type a message, link, or code to shine to the other device…"></textarea>
+        </label>
+        <ul id="sendFileList" class="filelist"></ul>
+        <p id="sendTotal" class="hint"></p>
+      </div>
+
+      <div class="card">
+        <h2>2 · Transport settings</h2>
+        <div class="field">
+          <span>Mode</span>
+          <div class="segmented" id="sendModeSeg">
+            <button type="button" data-value="color" class="active">Color matrix · fastest</button>
+            <button type="button" data-value="qr">Animated QR</button>
+          </div>
+        </div>
+        <div class="row2">
+          <label class="field" id="profileField">
+            <span>Grid size (must match receiver profile)</span>
+            <select id="gridProfile">
+              <option value="S">Small 36×24 — far / shaky</option>
+              <option value="M" selected>Medium 48×32</option>
+              <option value="L">Large 64×40</option>
+              <option value="XL">XL 84×52 — close &amp; steady</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Parallel lanes / tiles</span>
+            <select id="sendLanes">
+              <option value="1" selected>1</option>
+              <option value="2">2</option>
+              <option value="4">4</option>
+            </select>
+          </label>
+        </div>
+        <div class="row2">
+          <label class="field">
+            <span>Display rate</span>
+            <select id="sendFps">
+              <option value="10">10 fps</option>
+              <option value="20">20 fps</option>
+              <option value="30" selected>30 fps</option>
+              <option value="60">60 fps</option>
+            </select>
+          </label>
+          <label class="field" id="eccField">
+            <span>Error correction</span>
+            <select id="sendEcc">
+              <option value="12">Low — fastest, clean view</option>
+              <option value="24" selected>Balanced</option>
+              <option value="40">High — noisy / far</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>PIN / passphrase <em>(optional — encrypts the transfer)</em></span>
+          <input id="sendPin" type="password" autocomplete="off" placeholder="Leave empty for no encryption">
+        </label>
+        <label class="check"><input id="sendCompress" type="checkbox" checked> Compress when smaller (gzip)</label>
+        <label class="check"><input id="sendLoop" type="checkbox" checked> Loop until receiver confirms complete</label>
+        <div class="field">
+          <span>Favorite profiles</span>
+          <div class="row gap">
+            <select id="presetSelect"><option value="">— none saved —</option></select>
+            <button id="savePresetBtn" class="btn secondary" type="button">Save current</button>
+            <button id="deletePresetBtn" class="btn secondary" type="button">Delete</button>
+          </div>
+        </div>
+        <button id="startSendBtn" class="btn primary big" type="button">Start sending</button>
+        <p class="hint">Tip: make the sender screen as big and bright as possible, then point the receiver camera at it.</p>
+      </div>
+    </div>
+
+    <div id="sendStageWrap" class="card stage-card" hidden>
+      <div class="stage-head">
+        <div>
+          <h2 id="sendStageTitle">Sending…</h2>
+          <p id="sendSessionLine" class="hint"></p>
+        </div>
+        <div class="row gap">
+          <button id="pauseSendBtn" class="btn secondary" type="button">Pause</button>
+          <button id="fullscreenBtn" class="btn secondary" type="button">Fullscreen</button>
+          <button id="stopSendBtn" class="btn danger" type="button">Stop</button>
+        </div>
+      </div>
+      <div id="sendStage" class="stage">
+        <canvas id="sendCanvas" width="960" height="640"></canvas>
+      </div>
+      <div class="stats">
+        <div><span>Frames shown</span><strong id="statFrames">0</strong></div>
+        <div><span>Throughput</span><strong id="statRate">—</strong></div>
+        <div><span>Stream progress*</span><strong id="statSeq">—</strong></div>
+      </div>
+      <div class="progress"><div id="sendProgressBar"></div></div>
+      <p class="hint">* estimated from frames shown; the receiver shows exact progress. The stream loops fountain-coded frames until you stop it — the receiver needs any enough subset, not every frame.</p>
+    </div>
+  </section>
+
+  <!-- ============================== RECEIVE ============================== -->
+  <section id="tab-receive" class="tab-panel">
+    <div class="card">
+      <h2>Camera receiver</h2>
+      <div class="segmented" id="recvModeSeg">
+        <button type="button" data-value="color" class="active">Color matrix</button>
+        <button type="button" data-value="qr">Animated QR</button>
+      </div>
+      <div class="row2" style="margin-top:1rem">
+        <label class="field">
+          <span>Camera</span>
+          <select id="cameraSelect"><option value="">(start camera to list devices)</option></select>
+        </label>
+        <label class="field" id="lanesField">
+          <span>Lanes (match sender)</span>
+          <select id="recvLanes">
+            <option value="1" selected>1</option>
+            <option value="2">2</option>
+            <option value="4">4</option>
+          </select>
+        </label>
+      </div>
+      <label class="field">
+        <span>PIN / passphrase <em>(only if the sender encrypted)</em></span>
+        <input id="recvPin" type="password" autocomplete="off" placeholder="Same PIN as sender">
+      </label>
+      <div id="colorRecvControls">
+        <label class="check"><input id="autoCorners" type="checkbox" checked> Auto-detect screen corners (drag corners to refine)</label>
+        <label class="field">
+          <span>Reject blurry frames above this low-confidence share: <output id="confOut">18%</output></span>
+          <input id="confThreshold" type="range" min="2" max="60" value="18">
+        </label>
+      </div>
+      <div class="row gap">
+        <button id="startCamBtn" class="btn primary" type="button">Start camera</button>
+        <button id="stopCamBtn" class="btn secondary" type="button" disabled>Stop camera</button>
+        <button id="resetRecvBtn" class="btn secondary" type="button">Reset reception</button>
+      </div>
+      <p class="hint" id="recvHint">Point the camera at the sender screen, fill the frame with it, and drag the four corners onto the white screen border if auto-detect is off.</p>
+
+      <div class="camwrap">
+        <video id="camVideo" playsinline muted></video>
+        <canvas id="camOverlay"></canvas>
+      </div>
+      <div class="stats">
+        <div><span>Frames accepted</span><strong id="rStatAccepted">0</strong></div>
+        <div><span>Blocks solved</span><strong id="rStatSolved">—</strong></div>
+        <div><span>RS bytes corrected</span><strong id="rStatRs">0</strong></div>
+        <div><span>Throughput</span><strong id="rStatRate">—</strong></div>
+      </div>
+      <div class="progress"><div id="recvProgressBar"></div></div>
+      <p id="recvStatus" class="statusline">Idle.</p>
+      <div class="row2">
+        <div>
+          <h3>Rectified preview</h3>
+          <canvas id="rectPreview" width="240" height="160" class="preview"></canvas>
+          <p class="hint" id="rectPreviewHint">Shows what the decoder sees in each color cell.</p>
+        </div>
+        <div>
+          <h3>Received files</h3>
+          <ul id="recvFileList" class="filelist"></ul>
+          <div id="recvTextBox" hidden>
+            <textarea id="recvText" rows="6" readonly></textarea>
+            <button id="copyRecvTextBtn" class="btn secondary" type="button">Copy text</button>
+          </div>
+          <div class="row gap">
+            <button id="downloadAllBtn" class="btn primary" type="button" hidden>Download all</button>
+            <button id="saveFolderBtn" class="btn secondary" type="button" hidden>Save to folder…</button>
+          </div>
+          <p id="recvVerifyLine" class="hint"></p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================== SIMULATE ============================== -->
+  <section id="tab-simulate" class="tab-panel">
+    <div class="grid2">
+      <div class="card">
+        <h2>Loopback simulator</h2>
+        <p class="hint">No second device? This fakes a camera: the sender’s color frames are warped in perspective, dimmed, and noised, then decoded by the exact same receiver code.</p>
+        <label class="field">
+          <span>Demo payload</span>
+          <textarea id="simText" rows="6">GlazingData loopback test.
+The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs.
+0123456789 — this text travels as light through a simulated perspective warp.</textarea>
+        </label>
+        <div class="row2">
+          <label class="field">
+            <span>Grid</span>
+            <select id="simProfile">
+              <option value="S">Small 36×24</option>
+              <option value="M" selected>Medium 48×32</option>
+              <option value="L">Large 64×40</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Lanes</span>
+            <select id="simLanes"><option value="1" selected>1</option><option value="2">2</option></select>
+          </label>
+        </div>
+        <label class="field">
+          <span>Simulated fps: <output id="simFpsOut">10</output></span>
+          <input id="simFps" type="range" min="2" max="30" value="10">
+        </label>
+        <label class="field">
+          <span>Camera noise: <output id="simNoiseOut">14</output></span>
+          <input id="simNoise" type="range" min="0" max="45" value="14">
+        </label>
+        <label class="field">
+          <span>Brightness: <output id="simBrightOut">0.85</output></span>
+          <input id="simBright" type="range" min="45" max="130" value="85">
+        </label>
+        <button id="runSimBtn" class="btn primary big" type="button">Run loopback</button>
+        <button id="stopSimBtn" class="btn danger" type="button" hidden>Stop</button>
+      </div>
+      <div class="card">
+        <h2>Simulated camera view</h2>
+        <canvas id="simCanvas" width="480" height="360" class="simcanvas"></canvas>
+        <div class="stats">
+          <div><span>Frames fed</span><strong id="simStatFrames">0</strong></div>
+          <div><span>Decoded</span><strong id="simStatOk">0</strong></div>
+          <div><span>Rate</span><strong id="simStatRate">—</strong></div>
+        </div>
+        <div class="progress"><div id="simProgressBar"></div></div>
+        <p id="simStatus" class="statusline">Idle.</p>
+        <h3>Decoded text</h3>
+        <textarea id="simOutText" rows="6" readonly placeholder="…appears here when the loopback finishes"></textarea>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================== HISTORY ============================== -->
+  <section id="tab-history" class="tab-panel">
+    <div class="card">
+      <div class="stage-head">
+        <h2>Transfer history</h2>
+        <div class="row gap">
+          <label class="check"><input id="favOnly" type="checkbox"> Favorites only</label>
+          <button id="clearHistoryBtn" class="btn secondary" type="button">Clear all</button>
+        </div>
+      </div>
+      <p class="hint">Stored only in this browser (localStorage). Star an entry to favorite it.</p>
+      <ul id="historyList" class="historylist"></ul>
+    </div>
+    <div class="card">
+      <h2>How it works</h2>
+      <ul class="plain">
+        <li><strong>Color matrix mode:</strong> each screen frame is a grid of 16 colors (4 bits per cell) plus a calibration strip the receiver uses to fingerprint the exact colors under your lighting, a binary header strip (grid size, error correction, frame length), and Reed–Solomon parity interleaved across the frame.</li>
+        <li><strong>Fountain coding:</strong> the payload is cut into blocks and broadcast as endless XOR combinations (LT codes). The receiver needs only enough distinct frames — drops, blur, and glare just mean “wait for the next frame.”</li>
+        <li><strong>Perspective sampling:</strong> the receiver maps the screen quad to a flat grid with a homography; corners auto-detect on the bright screen border and can be dragged by hand.</li>
+        <li><strong>Animated QR mode:</strong> the same fountain frames ride inside byte-mode QR codes for maximum compatibility.</li>
+        <li><strong>Privacy:</strong> optional PIN/passphrase derives an AES-GCM key (PBKDF2). Nothing leaves the two devices — there is no server.</li>
+      </ul>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <p>GlazingData · zero-build static HTML/JS · files never leave your devices.</p>
+</footer>
+
+<script src="vendor/qrcode.min.js"></script>
+<script src="vendor/jsQR.js"></script>
+<script src="src/gf256.js"></script>
+<script src="src/fountain.js"></script>
+<script src="src/protocol.js"></script>
+<script src="src/homography.js"></script>
+<script src="src/matrix.js"></script>
+<script src="src/app.js"></script>
+</body>
+</html>

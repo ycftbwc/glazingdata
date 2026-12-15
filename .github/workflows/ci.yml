@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Syntax-check browser scripts
+        run: |
+          for f in src/*.js vendor/qrcode.min.js vendor/jsQR.js; do node --check "$f"; done
+      - name: Run test suite (Node)
+        run: node tests/run.mjs
+      - name: Static wiring check (every app.js id exists in index.html)
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          html = open('index.html').read()
+          app = open('src/app.js').read()
+          html_ids = set(re.findall(r'id="([^"]+)"', html))
+          app_ids = set(re.findall(r"\$\('([^']+)'\)", app))
+          dyn = set(re.findall(r"\.id = '([^']+)'", app))
+          missing = sorted(app_ids - html_ids - dyn)
+          if missing:
+              print('Missing element ids:', missing); sys.exit(1)
+          print('All app.js element ids resolve:', len(app_ids))
+          PY
