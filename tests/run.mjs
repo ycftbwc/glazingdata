@@ -71,6 +71,24 @@ ok(G.GF256.gfMul(200, G.GF256.gfInv(200)) === 1, 'gfInv');
   }
   ok(dec.isComplete() && eqBytes(dec.assemble(), data), 'Fountain decodes with ~25% frame loss (20KB)');
 }
+{
+  // Large-K regression (user report: QR stalls after several KiB): decode a
+  // 150KB payload (K=293) with loss must complete quickly and correctly.
+  const data = prngBytes(150000, 5);
+  const blockSize = 512;
+  const K = Math.ceil(data.length / blockSize);
+  const enc = new G.Fountain.FountainEncoder(data, blockSize, 777);
+  const dec = new G.Fountain.FountainDecoder(data.length, blockSize, K, 777);
+  const t0 = Date.now();
+  let seq = 0;
+  for (; seq < K * 3 && !dec.isComplete(); seq++) {
+    if (seq % 9 === 4) continue;
+    dec.addFrame(seq, enc.encodeFrame(seq).payload);
+  }
+  const elapsed = Date.now() - t0;
+  ok(dec.isComplete() && eqBytes(dec.assemble(), data),
+     'Fountain large-K decode (150KB, K=' + K + ', ' + elapsed + 'ms)');
+}
 
 // ---------- Protocol: blob prepare/open (plain, gzip) ----------
 {

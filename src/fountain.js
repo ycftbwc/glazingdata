@@ -167,6 +167,7 @@
       this.duplicateFrames = 0;
       this.complete = false;
       this._gaussTries = 0;
+      this._sinceGauss = 0;
     }
 
     isComplete() {
@@ -215,16 +216,23 @@
         }
       }
 
-      // If peeling stalled and we have enough equations for remaining unknowns, try fast GF(2) Gaussian elimination!
+      // If peeling stalled and we have enough equations for remaining
+      // unknowns, try GF(2) Gaussian elimination. Throttled (at most once
+      // per 6 accepted frames, only for <=128 remaining unknowns) and
+      // time-boxed inside the elimination: on a phone receiver an unbounded
+      // elimination on the UI thread can freeze frame processing for
+      // hundreds of ms per attempt.
+      this._sinceGauss++;
       if (!this.complete && this.solvedCount < this.K) {
         const remaining = this.K - this.solvedCount;
-        let liveEqs = 0;
-        for (let i = 0; i < this.equations.length; i++) {
-          if (!this.equations[i].dead) liveEqs++;
-        }
-        if (liveEqs >= remaining && remaining <= 512) {
-          this._gaussTries++;
-          if (liveEqs === remaining || this._gaussTries % 2 === 0 || remaining <= 64) {
+        if (remaining <= 128 && this._sinceGauss >= 6) {
+          let liveEqs = 0;
+          for (let i = 0; i < this.equations.length; i++) {
+            if (!this.equations[i].dead) liveEqs++;
+          }
+          if (liveEqs >= remaining) {
+            this._gaussTries++;
+            this._sinceGauss = 0;
             newlySolved += this._tryGaussianElimination();
           }
         }
@@ -314,10 +322,13 @@
         rowsData[r] = new Uint8Array(live[r].data);
       }
 
-      // Row echelon reduction
+      // Row echelon reduction (time-boxed: bail out rather than freeze
+      // the receiver UI thread; a later attempt will retry).
       const pivotRowForCol = new Int32Array(m).fill(-1);
+      const deadline = Date.now() + 30;
       let row = 0;
       for (let col = 0; col < m && row < live.length; col++) {
+        if ((col & 15) === 0 && Date.now() > deadline) return 0;
         const w = col >>> 5;
         const mask = 1 << (col & 31);
         let piv = -1;
