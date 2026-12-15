@@ -62,16 +62,17 @@ accepted-frame throughput live.
 - Send **multiple files, a whole folder, or a text message** (drag & drop supported)
 - Receive: per-file save, **download all**, or **save into a chosen folder**
   (`showDirectoryPicker` where available)
-- **Optional PIN/passphrase encryption** — AES-GCM with PBKDF2 key derivation;
-  wrong PINs are rejected by the GCM tag
 - Optional **gzip compression** when smaller
 - **SHA-256 verification** of every received file
 - Transfer **history** with **favorites** (star entries), persisted in
   `localStorage`
 - **Favorite send profiles** (saved transport presets)
 - Pause/resume, loop toggle, fullscreen sender stage, screen wake-lock
-- Camera selection, auto corner detection + draggable corners, blur
-  rejection threshold, rectified-preview feedback
+- Camera selection, adaptive auto corner detection (Otsu threshold +
+  largest bright component), automatic alignment refinement search,
+  draggable corners, blur rejection threshold, rectified-preview feedback
+- No encryption: payloads travel only as light between the two devices
+  (nothing is uploaded), but anyone who can see the sender screen can read it
 - **Loopback simulator**: fake camera with perspective warp, dimming and
   noise, decoded by the exact receiver code — no second device needed
 - Works from any static host; camera access requires HTTPS or localhost
@@ -92,9 +93,10 @@ node tests/run.mjs        # or: deno run --allow-read tests/run.mjs
 ```
 
 The suite covers GF(256) arithmetic, Reed–Solomon correction, LT fountain
-coding under frame loss, AES-GCM/gzip blob round-trips, frame packing,
+coding under frame loss, gzip blob round-trips, frame packing,
 color-matrix sampling, simulated-camera end-to-end transfers (single and
-dual lane), corner auto-detection, and the QR transport.
+dual lane), corner auto-detection (incl. dim screen and bright-room
+distractor cases), header alignment scoring, and the QR transport.
 
 ## Project layout
 
@@ -103,7 +105,7 @@ dual lane), corner auto-detection, and the QR transport.
 | `index.html`, `styles.css` | UI shell |
 | `src/gf256.js` | GF(256) + Reed–Solomon (interleaved) + CRC32/16 |
 | `src/fountain.js` | LT fountain encoder/decoder (peeling + Gaussian elimination) |
-| `src/protocol.js` | Manifest, framing, compression, AES-GCM PIN encryption |
+| `src/protocol.js` | Manifest, framing, compression |
 | `src/matrix.js` | 16-color palette, lane layout, rendering & sampling |
 | `src/homography.js` | Perspective math, corner detection, camera simulator |
 | `src/app.js` | Sender/receiver/simulator UI logic |
