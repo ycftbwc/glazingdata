@@ -71,12 +71,20 @@
           <label class="field">
             <span>Parallel lanes / tiles</span>
             <select id="sendLanes">
-              <option value="1" selected>1</option>
+              <option value="1">1</option>
               <option value="2">2</option>
               <option value="4">4</option>
             </select>
           </label>
         </div>
+        <label class="field" id="modField">
+          <span>Color modulation <em>(receiver auto-detects this from the header)</em></span>
+          <select id="sendModulation">
+            <option value="0">16 colors — fastest, needs accurate color</option>
+            <option value="1">4 colors — sturdier</option>
+            <option value="2" selected>Black &amp; white — most robust (like QR, but bigger cells)</option>
+          </select>
+        </label>
         <div class="row2">
           <label class="field">
             <span>Display rate</span>
@@ -177,7 +185,7 @@
         <button id="stopCamBtn" class="btn secondary" type="button" disabled>Stop camera</button>
         <button id="resetRecvBtn" class="btn secondary" type="button">Reset reception</button>
       </div>
-      <p class="hint" id="recvHint">Point the camera at the sender screen, fill the frame with it, and drag the four corners onto the white screen border if auto-detect is off.</p>
+      <p class="hint" id="recvHint">Point the camera at the sender screen and fill the frame with it — corners auto-detect, refine, and lock on their own. Dragging is only a fallback.</p>
 
       <div class="camwrap">
         <video id="camVideo" playsinline muted></video>

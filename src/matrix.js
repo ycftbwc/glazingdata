@@ -26,6 +26,21 @@
     return Math.floor(profile.gridW * profile.gridH / 2);
   }
 
+  // Modulation modes (carried in the strip header's mode field):
+  // 0 = 16 colors (4 bits/cell, fastest, needs decent color reproduction)
+  // 1 = 4 colors (2 bits/cell): black, white, red, cyan
+  // 2 = binary (1 bit/cell): black/white only — survives screens/cameras
+  //     whose color handling destroys hue distinctions (like QR does)
+  const MODES = {
+    0: { bpp: 4, colors: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] },
+    1: { bpp: 2, colors: [0, 7, 4, 3] },
+    2: { bpp: 1, colors: [0, 7] },
+  };
+  function capacityForMode(profile, mode) {
+    const m = MODES[mode] || MODES[0];
+    return Math.floor(profile.gridW * profile.gridH * m.bpp / 8);
+  }
+
   // Lane aspect ratio (width/height) that makes data cells square.
   // Rendering lanes at any other aspect stretches cells (wasting camera
   // resolution in one axis); the sender stage should use lanes*this.
@@ -47,7 +62,8 @@
   // Iterate every filled rect of a lane. cb(x,y,w,h,r,g,b) in px.
   // frameBytes: wire bytes (padded by caller to capacity; missing = 0).
   // stripBytes: 9-byte Protocol.stripEncode output.
-  function laneRects(w, h, frameBytes, profile, stripBytes, cb) {
+  function laneRects(w, h, frameBytes, profile, stripBytes, cb, mode) {
+    const mod = MODES[mode] || MODES[0];
     const white = PALETTE[7], black = PALETTE[0]; // palette idx7 = white, idx0 = black
     // White ring (full), then black interior.
     cb(0, 0, w, h, white[0], white[1], white[2]);
@@ -86,24 +102,25 @@
     const gx = cw0 * (1 - insetFrac) / 2;
     const gy = ch0 * (1 - insetFrac) / 2;
     for (let idx = 0; idx < W * Hh; idx++) {
-      const byte = frameBytes[idx >> 1] || 0;
-      const nib = (idx & 1) === 0 ? (byte >> 4) : (byte & 15);
-      const c = PALETTE[nib];
+      const bitPos = idx * mod.bpp;
+      const byte = frameBytes[bitPos >> 3] || 0;
+      const val = (byte >> (8 - mod.bpp - (bitPos & 7))) & ((1 << mod.bpp) - 1);
+      const c = PALETTE[mod.colors[val]];
       const col = idx % W, row = Math.floor(idx / W);
       cb(D.x0 * w + col * cw0 + gx, D.y0 * h + row * ch0 + gy,
         cw0 * insetFrac, ch0 * insetFrac, c[0], c[1], c[2]);
     }
   }
 
-  function renderLaneCtx(ctx, x, y, w, h, frameBytes, profile, stripBytes) {
+  function renderLaneCtx(ctx, x, y, w, h, frameBytes, profile, stripBytes, mode) {
     laneRects(w, h, frameBytes, profile, stripBytes, (rx, ry, rw, rh, r, g, b) => {
       ctx.fillStyle = 'rgb(' + r + ',' + g + ',' + b + ')';
       ctx.fillRect(x + rx, y + ry, rw, rh);
-    });
+    }, mode);
   }
 
   // Pure-JS rasterizer (tests / simulator). Returns {width,height,data}.
-  function rasterizeLane(wPx, hPx, frameBytes, profile, stripBytes) {
+  function rasterizeLane(wPx, hPx, frameBytes, profile, stripBytes, mode) {
     const img = { width: wPx, height: hPx, data: new Uint8ClampedArray(wPx * hPx * 4) };
     laneRects(wPx, hPx, frameBytes, profile, stripBytes, (x, y, rw, rh, r, g, b) => {
       const x0 = Math.max(0, Math.floor(x)), x1 = Math.min(wPx, Math.ceil(x + rw));
@@ -114,7 +131,7 @@
           img.data[o] = r; img.data[o + 1] = g; img.data[o + 2] = b; img.data[o + 3] = 255;
         }
       }
-    });
+    }, mode);
     return img;
   }
 
@@ -125,10 +142,12 @@
   // absorbs screen/camera brightness variation across the frame (PWM
   // banding, vignetting, exposure gradients) while the penalty keeps
   // same-ray colors apart. λ=0.15 measured best in simulation sweeps.
-  function classifyColor(rgb, refs) {
-    let best = -1, second = -1;
+  function classifyColor(rgb, refs, subset) {
+    const indices = subset || PALETTE.map((_, i) => i);
+    let best = -1, second = -1, bestPos = -1;
     let bd = Infinity, sd = Infinity;
-    for (let i = 0; i < 16; i++) {
+    for (let pos = 0; pos < indices.length; pos++) {
+      const i = indices[pos];
       const ref = refs[i];
       const denom = ref[0] * ref[0] + ref[1] * ref[1] + ref[2] * ref[2];
       let d;
@@ -141,10 +160,10 @@
         const dr = rgb[0] - s * ref[0], dg = rgb[1] - s * ref[1], db = rgb[2] - s * ref[2];
         d = dr * dr + dg * dg + db * db + 0.15 * (s - 1) * (s - 1) * denom;
       }
-      if (d < bd) { sd = bd; second = best; bd = d; best = i; }
+      if (d < bd) { sd = bd; second = best; bd = d; best = i; bestPos = pos; }
       else if (d < sd) { sd = d; second = i; }
     }
-    return { idx: best, second, bestDist: bd, secondDist: sd };
+    return { idx: best, pos: bestPos, second, bestDist: bd, secondDist: sd };
   }
 
   function luminance(rgb) { return 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]; }
@@ -232,8 +251,9 @@
     }
     const W = strip.gridW, Hh = strip.gridH;
     if (W < 8 || W > 220 || Hh < 8 || Hh > 220) return { ok: false, reason: 'grid-dims' };
+    const mod = MODES[strip.mode] || MODES[0];
     const D = LAYOUT.data;
-    const cap = Math.floor(W * Hh / 2);
+    const cap = Math.floor(W * Hh * mod.bpp / 8);
     const bytes = new Uint8Array(cap);
     let lowConf = 0;
     const totalCells = W * Hh;
@@ -241,11 +261,11 @@
       const col = idx % W, row = Math.floor(idx / W);
       const u = lerp(D.x0, D.x1, (col + 0.5) / W);
       const v = lerp(D.y0, D.y1, (row + 0.5) / Hh);
-      const cl = classifyColor(sampleUV(u, v, (D.x1 - D.x0) / W, (D.y1 - D.y0) / Hh), classifyRefs);
+      const cl = classifyColor(sampleUV(u, v, (D.x1 - D.x0) / W, (D.y1 - D.y0) / Hh), classifyRefs, mod.colors);
       // Low confidence: runner-up nearly as close as winner.
       if (cl.secondDist < cl.bestDist * 2.25) lowConf++;
-      if ((idx & 1) === 0) bytes[idx >> 1] = cl.idx << 4;
-      else bytes[idx >> 1] |= cl.idx;
+      const bitPos = idx * mod.bpp;
+      bytes[bitPos >> 3] |= cl.pos << (8 - mod.bpp - (bitPos & 7));
     }
     return {
       ok: true, strip, bytes, refs, lowConf, totalCells,
@@ -254,7 +274,7 @@
   }
 
   Glaze.Matrix = {
-    PALETTE, PALETTE_CSS, PROFILES, capacityBytes, laneAspect, LAYOUT,
+    PALETTE, PALETTE_CSS, PROFILES, capacityBytes, capacityForMode, laneAspect, MODES, LAYOUT,
     laneRects, renderLaneCtx, rasterizeLane, classifyColor, luminance, sampleLane,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : self);
