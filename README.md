@@ -46,6 +46,7 @@ Payload bytes per frame × fps, per lane (balanced error correction):
 
 | Grid | Payload/frame | @30 fps | @60 fps |
 |------|--------------:|--------:|--------:|
+| 28×20 (XS) | 206 B | ~6 KB/s | ~12 KB/s |
 | 36×24 (S) | 358 B | ~10 KB/s | ~21 KB/s |
 | 48×32 (M) | 667 B | ~20 KB/s | ~39 KB/s |
 | 64×40 (L) | 1129 B | ~33 KB/s | ~66 KB/s |
@@ -70,7 +71,12 @@ accepted-frame throughput live.
 - Pause/resume, loop toggle, fullscreen sender stage, screen wake-lock
 - Camera selection, adaptive auto corner detection (Otsu threshold +
   largest bright component), automatic alignment refinement search,
-  draggable corners, blur rejection threshold, rectified-preview feedback
+  header-bypass sampling once grid parameters are learned, gain-tolerant
+  color classification (PWM banding/vignetting), draggable corners, blur
+  rejection threshold, rectified-preview feedback
+- Sender frames are vsync-locked (drawn only inside `requestAnimationFrame`)
+  so rolling-shutter cameras don't capture half-old/half-new frames;
+  defaults are modest-hardware friendly (Small grid, 15 fps)
 - No encryption: payloads travel only as light between the two devices
   (nothing is uploaded), but anyone who can see the sender screen can read it
 - **Loopback simulator**: fake camera with perspective warp, dimming and

@@ -16,6 +16,7 @@
   const PALETTE_CSS = PALETTE.map(css);
 
   const PROFILES = {
+    XS: { id: 'XS', name: 'XS 28×20 — most forgiving', gridW: 28, gridH: 20 },
     S: { id: 'S', name: 'Small 36×24', gridW: 36, gridH: 24 },
     M: { id: 'M', name: 'Medium 48×32', gridW: 48, gridH: 32 },
     L: { id: 'L', name: 'Large 64×40', gridW: 64, gridH: 40 },
@@ -109,13 +110,29 @@
     return img;
   }
 
+  // Penalized gain-fit classification: cell ≈ s * ref with s clamped to
+  // [0.55, 1.45] and a prior penalty λ(s-1)²|ref|². Pure gain invariance
+  // would be catastrophic (palette colors share hue rays — white/gray/
+  // black, cyan/teal — and differ only in brightness), but free gain
+  // absorbs screen/camera brightness variation across the frame (PWM
+  // banding, vignetting, exposure gradients) while the penalty keeps
+  // same-ray colors apart. λ=0.15 measured best in simulation sweeps.
   function classifyColor(rgb, refs) {
     let best = -1, second = -1;
     let bd = Infinity, sd = Infinity;
     for (let i = 0; i < 16; i++) {
       const ref = refs[i];
-      const dr = rgb[0] - ref[0], dg = rgb[1] - ref[1], db = rgb[2] - ref[2];
-      const d = dr * dr + dg * dg + db * db;
+      const denom = ref[0] * ref[0] + ref[1] * ref[1] + ref[2] * ref[2];
+      let d;
+      if (denom < 900) {
+        const dr = rgb[0] - ref[0], dg = rgb[1] - ref[1], db = rgb[2] - ref[2];
+        d = dr * dr + dg * dg + db * db;
+      } else {
+        let s = (rgb[0] * ref[0] + rgb[1] * ref[1] + rgb[2] * ref[2]) / denom;
+        s = Math.max(0.55, Math.min(1.45, s));
+        const dr = rgb[0] - s * ref[0], dg = rgb[1] - s * ref[1], db = rgb[2] - s * ref[2];
+        d = dr * dr + dg * dg + db * db + 0.15 * (s - 1) * (s - 1) * denom;
+      }
       if (d < bd) { sd = bd; second = best; bd = d; best = i; }
       else if (d < sd) { sd = d; second = i; }
     }
@@ -126,24 +143,42 @@
 
   // Sample one lane out of a camera image. img: {width,height,data(RGBA)}.
   // quad: [TL,TR,BR,BL] px points of THIS lane.
-  // Returns {ok, strip, bytes, lowConf, totalCells, refs} or {ok:false, reason}.
-  function sampleLane(img, quad) {
+  // opts: {knownParams: {gridW,gridH,nsym,frameLen} — skip header decoding
+  //        when the strip is unreadable (params learned from earlier frames),
+  //        refs: smoothed calibration refs to classify with instead of this
+  //        frame's measured refs}
+  // Returns {ok, strip, bytes, lowConf, totalCells, refs} or {ok:false, reason}
+  // (strip failures also carry magicMatches/headerMargin for alignment scoring).
+  function sampleLane(img, quad, opts) {
+    opts = opts || {};
     const Hg = Glaze.Homography;
     const H = Hg.homographyFromQuad(quad);
     if (!H) return { ok: false, reason: 'homography' };
-    // Patch radius from approximate lane pixel width.
-    const laneWPx = Math.hypot(quad[1][0] - quad[0][0], quad[1][1] - quad[0][1]);
-    const radius = laneWPx > 260 ? 1 : 0;
-    const sampleUV = (u, v) => {
+    // Adaptive patch radius: average over the central part of each cell,
+    // sized from the local homography Jacobian. A fixed 3x3 patch is
+    // vulnerable to screen-pixel moire and sensor noise on real cameras.
+    const sampleUV = (u, v, wu, hv) => {
       const p = Hg.applyH(H, u, v);
+      let radius = 1;
+      if (wu && hv) {
+        const e = 0.01;
+        const px = Hg.applyH(H, u + e, v);
+        const py = Hg.applyH(H, u, v + e);
+        const sx = Math.hypot(px[0] - p[0], px[1] - p[1]) / e;
+        const sy = Math.hypot(py[0] - p[0], py[1] - p[1]) / e;
+        const cellPx = Math.min(wu * sx, hv * sy);
+        radius = Math.max(0, Math.min(4, Math.round(cellPx * 0.18)));
+      }
       return Hg.samplePatch(img, p[0], p[1], radius);
     };
     // Calibration refs.
     const C = LAYOUT.calib;
     const refs = [];
     for (let i = 0; i < 16; i++) {
-      refs.push(sampleUV(lerp(C.x0, C.x1, (i + 0.5) / 16), (C.y0 + C.y1) / 2));
+      refs.push(sampleUV(lerp(C.x0, C.x1, (i + 0.5) / 16), (C.y0 + C.y1) / 2,
+        (C.x1 - C.x0) / 16, C.y1 - C.y0));
     }
+    const classifyRefs = opts.refs || refs;
     // Header bits with luminance threshold between measured black/white.
     const lumBlack = luminance(refs[0]), lumWhite = luminance(refs[7]);
     const thr = (lumBlack + lumWhite) / 2; // idx0=black ref, idx7=white ref
@@ -159,7 +194,7 @@
         const row = group * 3 + r;
         const u = lerp(Hd.x0, Hd.x1, (col + 0.5) / Hd.cols);
         const v = lerp(Hd.y0, Hd.y1, (row + 0.5) / Hd.rows);
-        const lum = luminance(sampleUV(u, v));
+        const lum = luminance(sampleUV(u, v, (Hd.x1 - Hd.x0) / Hd.cols, (Hd.y1 - Hd.y0) / Hd.rows));
         if (lum > thr) votes++;
         marginSum += Math.min(1, Math.abs(lum - thr) / halfRange);
         marginN++;
@@ -177,7 +212,13 @@
     let magicBad = 0;
     while (magicXor) { magicBad += magicXor & 1; magicXor >>= 1; }
     const magicMatches = 16 - magicBad;
-    const strip = Glaze.Protocol.stripDecode(stripByteArr);
+    let strip = Glaze.Protocol.stripDecode(stripByteArr);
+    if (!strip && opts.knownParams) {
+      // Header unreadable this frame, but grid/nsym/frameLen are known from
+      // earlier successful frames (frameLen is constant per session), so
+      // sample the data area directly. RS + frame CRC still guard errors.
+      strip = opts.knownParams;
+    }
     if (!strip) {
       return { ok: false, reason: 'strip', refs, stripBytes: stripByteArr, magicMatches, headerMargin };
     }
@@ -192,7 +233,7 @@
       const col = idx % W, row = Math.floor(idx / W);
       const u = lerp(D.x0, D.x1, (col + 0.5) / W);
       const v = lerp(D.y0, D.y1, (row + 0.5) / Hh);
-      const cl = classifyColor(sampleUV(u, v), refs);
+      const cl = classifyColor(sampleUV(u, v, (D.x1 - D.x0) / W, (D.y1 - D.y0) / Hh), classifyRefs);
       // Low confidence: runner-up nearly as close as winner.
       if (cl.secondDist < cl.bestDist * 2.25) lowConf++;
       if ((idx & 1) === 0) bytes[idx >> 1] = cl.idx << 4;
