@@ -2,13 +2,15 @@
   'use strict';
   const Glaze = root.Glaze || (root.Glaze = {});
 
-  // 16 maximally-separated colors (8 cube corners + 8 interior points,
-  // min pairwise Euclidean distance 127 in RGB). 4 bits per cell.
+  // 16 colors: 8 RGB cube corners + 8 brighter interior points at 145
+  // (min pairwise distance 110). The 145 set avoids near-black colors that
+  // crush into ambient glare on real cameras. 4 bits per cell.
+  // NOTE: white = index 7, black = index 0.
   const PALETTE = [
     [0, 0, 0], [0, 0, 255], [0, 255, 0], [0, 255, 255],
     [255, 0, 0], [255, 0, 255], [255, 255, 0], [255, 255, 255],
-    [128, 128, 128], [0, 128, 128], [128, 0, 128], [128, 128, 0],
-    [0, 0, 128], [0, 128, 0], [0, 128, 255], [0, 255, 128],
+    [145, 145, 145], [0, 145, 145], [145, 0, 145], [145, 145, 0],
+    [0, 145, 255], [0, 255, 145], [145, 0, 255], [145, 145, 255],
   ];
   const css = (c) => 'rgb(' + c[0] + ',' + c[1] + ',' + c[2] + ')';
   const PALETTE_CSS = PALETTE.map(css);
@@ -143,9 +145,12 @@
       refs.push(sampleUV(lerp(C.x0, C.x1, (i + 0.5) / 16), (C.y0 + C.y1) / 2));
     }
     // Header bits with luminance threshold between measured black/white.
-    const thr = (luminance(refs[0]) + luminance(refs[7])) / 2; // idx0=black ref, idx7=white ref
+    const lumBlack = luminance(refs[0]), lumWhite = luminance(refs[7]);
+    const thr = (lumBlack + lumWhite) / 2; // idx0=black ref, idx7=white ref
+    const halfRange = Math.max(1, (lumWhite - lumBlack) / 2);
     const Hd = LAYOUT.header;
     const bits = new Uint8Array(72);
+    let marginSum = 0, marginN = 0;
     for (let j = 0; j < 72; j++) {
       const col = j % Hd.cols;
       const group = Math.floor(j / Hd.cols);
@@ -154,16 +159,28 @@
         const row = group * 3 + r;
         const u = lerp(Hd.x0, Hd.x1, (col + 0.5) / Hd.cols);
         const v = lerp(Hd.y0, Hd.y1, (row + 0.5) / Hd.rows);
-        if (luminance(sampleUV(u, v)) > thr) votes++;
+        const lum = luminance(sampleUV(u, v));
+        if (lum > thr) votes++;
+        marginSum += Math.min(1, Math.abs(lum - thr) / halfRange);
+        marginN++;
       }
       bits[j] = votes >= 2 ? 1 : 0;
     }
+    const headerMargin = marginN ? marginSum / marginN : 0;
     const stripByteArr = new Uint8Array(9);
     for (let j = 0; j < 72; j++) {
       if (bits[j]) stripByteArr[j >> 3] |= 1 << (7 - (j & 7));
     }
+    // Alignment score for quad refinement: how many of the 16 magic bits
+    // ('G','Z') decoded correctly, plus average header-bit margin.
+    let magicXor = (stripByteArr[0] ^ 0x47) | (stripByteArr[1] ^ 0x5a);
+    let magicBad = 0;
+    while (magicXor) { magicBad += magicXor & 1; magicXor >>= 1; }
+    const magicMatches = 16 - magicBad;
     const strip = Glaze.Protocol.stripDecode(stripByteArr);
-    if (!strip) return { ok: false, reason: 'strip' };
+    if (!strip) {
+      return { ok: false, reason: 'strip', refs, stripBytes: stripByteArr, magicMatches, headerMargin };
+    }
     const W = strip.gridW, Hh = strip.gridH;
     if (W < 8 || W > 220 || Hh < 8 || Hh > 220) return { ok: false, reason: 'grid-dims' };
     const D = LAYOUT.data;
@@ -183,7 +200,7 @@
     }
     return {
       ok: true, strip, bytes, refs, lowConf, totalCells,
-      lowConfFrac: lowConf / totalCells,
+      lowConfFrac: lowConf / totalCells, magicMatches, headerMargin,
     };
   }
 

@@ -262,7 +262,6 @@
       filesData.push({ name: f.name, type: f.type, data: f.data });
     }
     const prepared = await P.prepareBlob(filesData, {
-      pin: opts.pin || null,
       compress: opts.compress,
       kind: opts.kind,
       textPreview: opts.kind === 'text' ? new TextDecoder().decode(fileEntries[0].data) : undefined,
@@ -332,9 +331,13 @@
       qr.addData(bin, 'Byte');
       qr.make();
       const count = qr.getModuleCount();
-      const cell = tile / count;
-      const ox = lane * (W / sendState.lanes) + (W / sendState.lanes - tile) / 2;
-      const oy = (H - tile) / 2;
+      // Quiet zone: shrink the code to 84% of its tile so a white margin
+      // (the canvas is filled white) surrounds it — decoders need it.
+      const qrSpan = tile * 0.84;
+      const cell = qrSpan / count;
+      const slotW = W / sendState.lanes;
+      const ox = lane * slotW + (slotW - qrSpan) / 2;
+      const oy = (H - qrSpan) / 2;
       ctx.fillStyle = '#000';
       for (let r = 0; r < count; r++) {
         for (let c = 0; c < count; c++) {
@@ -422,7 +425,7 @@
     const fps = parseInt($('sendFps').value, 10);
     const profile = M.PROFILES[$('gridProfile').value];
     const nsym = mode === 'qr' ? 24 : parseInt($('sendEcc').value, 10);
-    const cap = mode === 'qr' ? 1100 : M.capacityBytes(profile);
+    const cap = mode === 'qr' ? 760 : M.capacityBytes(profile);
     const blockSize = P.framePayloadCapacity(cap, nsym);
     if (blockSize <= 0) { alert('Frame too small for this error correction level.'); return; }
     if (mode === 'qr' && typeof qrcode === 'undefined') {
@@ -435,7 +438,6 @@
     let built;
     try {
       built = await buildSession(entries, {
-        pin: $('sendPin').value.trim() || null,
         compress: $('sendCompress').checked,
         kind, blockSize,
       });
@@ -464,7 +466,6 @@
       'Session ' + built.session.sessionId.toString(16).padStart(8, '0') +
       ' · ' + fmtBytes(entries.reduce((a, e) => a + e.size, 0)) +
       ' · ' + built.session.K + ' blocks · ' + lanes + ' lane(s) · ' + fps + ' fps' +
-      (built.session.flags & P.FLAG_ENCRYPTED ? ' · encrypted' : '') +
       (built.session.flags & P.FLAG_COMPRESSED ? ' · compressed' : '');
     sizeSendCanvas();
     requestWakeLock();
@@ -500,6 +501,7 @@
     pendingBlob: null, pendingMeta: null, received: null,
     processCanvas: document.createElement('canvas'),
     startedAt: 0, rateSamples: [],
+    stripFails: 0, lastRefineAt: 0, wantRefine: false, refinedForFailKey: '',
   };
   recvState.core = new ReceiverCore(onReceiveComplete);
 
@@ -690,12 +692,62 @@
     }
   }
 
+  // --- Automatic quad refinement -------------------------------------------
+  // A few pixels of corner error destroys header decoding. When the header
+  // strip fails repeatedly, search small scale/shift perturbations of the
+  // quad around its centroid and keep the best-scoring alignment (header
+  // magic-bit matches + margin, or a fully decoded strip).
+  function alignmentScore(sampled) {
+    if (!sampled) return -1e9;
+    if (sampled.ok) return 10000 - (sampled.lowConfFrac || 0) * 4000;
+    if (sampled.reason === 'strip') {
+      return (sampled.magicMatches || 0) * 100 + (sampled.headerMargin || 0) * 50;
+    }
+    return -1000;
+  }
+  function transformCorners(corners, scale, dx, dy) {
+    return corners.map((c) => [
+      0.5 + (c[0] - 0.5) * scale + dx,
+      0.5 + (c[1] - 0.5) * scale + dy,
+    ]);
+  }
+  function refineAlignment(img, pw, ph, lanes) {
+    const toPx = (cs) => cs.map((c) => [c[0] * pw, c[1] * ph]);
+    const laneQ = (cs) => Hg.splitQuad(toPx(cs), lanes, 0);
+    const q0 = laneQ(recvState.corners);
+    if (!q0) return false;
+    let bestScore = alignmentScore(M.sampleLane(img, q0));
+    let bestCorners = null;
+    const scales = [0.955, 0.97, 0.982, 1.018, 1.03, 1.045, 1.06];
+    const shifts = [-0.01, 0, 0.01];
+    for (const s of scales) {
+      for (const dx of shifts) {
+        for (const dy of shifts) {
+          const cs = transformCorners(recvState.corners, s, dx, dy);
+          const q = laneQ(cs);
+          if (!q) continue;
+          const sc = alignmentScore(M.sampleLane(img, q));
+          if (sc > bestScore) { bestScore = sc; bestCorners = cs; }
+        }
+      }
+    }
+    if (bestCorners) {
+      recvState.corners = bestCorners;
+      recvState.userDragged = true; // don't let auto-detect overwrite the fix
+      recvState.lastHashByLane = {};
+      drawOverlay();
+      return true;
+    }
+    return false;
+  }
+  $('refineBtn').addEventListener('click', () => { recvState.wantRefine = true; });
+
   function processCameraFrame() {
     const video = $('camVideo');
     if (!video || video.readyState < 2 || !video.videoWidth) return;
     const mode = getRecvMode();
     const proc = recvState.processCanvas;
-    const pw = 800;
+    const pw = 1024;
     const ph = Math.round(pw * video.videoHeight / video.videoWidth);
     if (proc.width !== pw || proc.height !== ph) { proc.width = pw; proc.height = ph; }
     const pctx = proc.getContext('2d', { willReadFrequently: true });
@@ -739,7 +791,11 @@
       const laneQuad = Hg.splitQuad(quadPx, lanes, lane);
       if (!laneQuad) continue;
       const sampled = M.sampleLane(img, laneQuad);
-      if (!sampled.ok) continue;
+      if (!sampled.ok) {
+        if (lane === 0 && sampled.reason === 'strip') recvState.stripFails++;
+        continue;
+      }
+      if (lane === 0) recvState.stripFails = 0;
       anyOk = true;
       if (lane === 0) drawRectified(sampled);
       if (sampled.lowConfFrac > thr) {
@@ -758,8 +814,19 @@
       }
       if (recvState.core.completed) break;
     }
-    if (!anyOk && recvState.tick % 10 === 0) {
-      setRecvStatus('No color frame found yet — check corners / lanes / grid alignment.');
+    // Header unreadable repeatedly: alignment is likely off by a few px.
+    const now = Date.now();
+    if (!recvState.core.completed &&
+        (recvState.wantRefine || (recvState.stripFails >= 3 && now - recvState.lastRefineAt > 1500))) {
+      recvState.wantRefine = false;
+      recvState.lastRefineAt = now;
+      recvState.stripFails = 0;
+      const improved = refineAlignment(img, pw, ph, lanes);
+      setRecvStatus(improved
+        ? 'Alignment auto-refined — looking for frames…'
+        : 'Alignment search found no better corners. Drag the 4 handles exactly onto the white screen border, brighten the sender screen, and try the Small grid.');
+    } else if (!anyOk && recvState.tick % 10 === 0) {
+      setRecvStatus('Waiting for a decodable header… make the sender fill the frame, bright and steady; Small grid (36×24) is the most forgiving.');
     }
     updateRecvStats();
   }
@@ -767,43 +834,24 @@
   async function onReceiveComplete(blob, meta, core) {
     recvState.pendingBlob = blob;
     recvState.pendingMeta = meta;
-    setRecvStatus('All blocks received — decrypting & verifying…');
-    await openReceived(blob, meta, $('recvPin').value.trim() || '');
+    setRecvStatus('All blocks received — verifying…');
+    await openReceived(blob, meta);
   }
 
-  async function openReceived(blob, meta, pin) {
+  async function openReceived(blob, meta) {
     try {
-      const opened = await P.openBlob(blob, meta.flags, pin || null);
+      const opened = await P.openBlob(blob, meta.flags);
       recvState.received = opened;
       renderReceived(opened, meta, coreUnusedDuration());
       setRecvStatus('Transfer complete.');
     } catch (e) {
-      setRecvStatus(e.message + ' — enter the correct PIN and press “Unlock with PIN”.');
-      showUnlockButton(blob, meta);
+      setRecvStatus('Received data could not be opened: ' + e.message);
     }
   }
   function coreUnusedDuration() {
     const core = recvState.core;
     return core.firstAt ? (Date.now() - core.firstAt) : 0;
   }
-  function showUnlockButton(blob, meta) {
-    let btn = $('unlockBtn');
-    if (!btn) {
-      btn = document.createElement('button');
-      btn.id = 'unlockBtn';
-      btn.className = 'btn primary';
-      btn.type = 'button';
-      btn.textContent = 'Unlock with PIN';
-      $('downloadAllBtn').parentElement.insertBefore(btn, $('downloadAllBtn'));
-      btn.addEventListener('click', () => openReceived(blob, meta, $('recvPin').value.trim() || ''));
-    }
-    btn.hidden = false;
-  }
-  $('recvPin').addEventListener('change', () => {
-    if (recvState.pendingBlob && !recvState.received) {
-      openReceived(recvState.pendingBlob, recvState.pendingMeta, $('recvPin').value.trim() || '');
-    }
-  });
 
   function renderReceived(opened, meta, durationMs) {
     const ul = $('recvFileList');
@@ -824,8 +872,6 @@
       li.appendChild(dl);
       ul.appendChild(li);
     });
-    const unlockBtn = $('unlockBtn');
-    if (unlockBtn) unlockBtn.hidden = true;
     $('downloadAllBtn').hidden = opened.files.length === 0;
     $('saveFolderBtn').hidden = !opened.files.length;
     $('recvVerifyLine').textContent =
@@ -929,7 +975,7 @@
     const text = $('simText').value || 'GlazingData simulation payload. '.repeat(4);
     const built = await buildSession(
       [{ name: 'message.txt', type: 'text/plain', size: te.encode(text).length, data: te.encode(text) }],
-      { pin: null, compress: true, kind: 'text', blockSize });
+      { compress: true, kind: 'text', blockSize });
     simState.encoder = built.encoder;
     simState.session = built.session;
     simState.profile = profile;
@@ -940,7 +986,7 @@
     simState.decoded = 0;
     simState.startedAt = Date.now();
     simState.core = new ReceiverCore(async (blob, meta) => {
-      const opened = await P.openBlob(blob, meta.flags, null);
+      const opened = await P.openBlob(blob, meta.flags);
       $('simOutText').value = opened.files.length ? new TextDecoder().decode(opened.files[0].data) : '';
       const sec = Math.max(0.1, (Date.now() - simState.startedAt) / 1000);
       $('simStatus').textContent =

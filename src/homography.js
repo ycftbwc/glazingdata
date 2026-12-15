@@ -96,58 +96,109 @@
     return [r / n, g / n, b / n];
   }
 
-  // Auto-detect a bright-framed quad (sender frames have a white ring on a
-  // dark background). img: {width,height,data(RGBA)}. Returns [TL,TR,BR,BL]
-  // in px, or null. Extreme-point heuristic on the bright mask extremes.
-  function autoDetectQuad(img, thresh) {
-    thresh = thresh == null ? 165 : thresh;
+  // Otsu threshold over a luminance histogram (adaptive: works when the
+  // screen is dim, where a fixed threshold finds nothing at all).
+  function otsuThreshold(hist, total) {
+    let sum = 0;
+    for (let i = 0; i < 256; i++) sum += i * hist[i];
+    let sumB = 0, wB = 0, best = -1, bestT = 128;
+    for (let t = 0; t < 256; t++) {
+      wB += hist[t];
+      if (wB === 0) continue;
+      const wF = total - wB;
+      if (wF === 0) break;
+      sumB += t * hist[t];
+      const mB = sumB / wB;
+      const mF = (sum - sumB) / wF;
+      const between = wB * wF * (mB - mF) * (mB - mF);
+      if (between > best) { best = between; bestT = t; }
+    }
+    return bestT;
+  }
+
+  // Auto-detect a bright-framed quad (sender frames have a white ring).
+  // Adaptive Otsu threshold on a 2x-downsampled luminance grid, largest
+  // connected bright component (ignores lamps/windows elsewhere in the
+  // room), then extreme-point corners of that component.
+  // img: {width,height,data(RGBA)}. Returns [TL,TR,BR,BL] px or null.
+  // Optional thresh overrides the adaptive threshold.
+  function autoDetectQuad(img, threshOverride) {
     const w = img.width, h = img.height, data = img.data;
-    const pts = [];
     const step = 2;
-    // Row extremes
-    for (let y = 0; y < h; y += step) {
-      let minX = -1, maxX = -1;
-      const rowOff = y * w * 4;
-      for (let x = 0; x < w; x += 1) {
-        const o = rowOff + x * 4;
-        const lum = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
-        if (lum > thresh) {
-          if (minX < 0) minX = x;
-          maxX = x;
+    const gw = Math.ceil(w / step), gh = Math.ceil(h / step);
+    const lum = new Uint8Array(gw * gh);
+    const hist = new Int32Array(256);
+    for (let gy = 0; gy < gh; gy++) {
+      const rowOff = (gy * step) * w * 4;
+      for (let gx = 0; gx < gw; gx++) {
+        const o = rowOff + (gx * step) * 4;
+        const v = Math.round(0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2]);
+        lum[gy * gw + gx] = v;
+        hist[v]++;
+      }
+    }
+    const total = gw * gh;
+    // If even the brightest pixels are dim, there is no usable screen.
+    let p99 = 0, seen = 0;
+    for (let i = 255; i >= 0 && p99 === 0; i--) {
+      seen += hist[i];
+      if (seen >= total * 0.01) p99 = i;
+    }
+    if (p99 < 55) return null;
+    const thresh = threshOverride != null ? threshOverride : otsuThreshold(hist, total);
+    const mask = new Uint8Array(total);
+    for (let i = 0; i < total; i++) mask[i] = lum[i] > thresh ? 1 : 0;
+
+    // Largest 4-connected component (iterative flood fill).
+    const label = new Int32Array(total).fill(-1);
+    let bestLabel = -1, bestSize = 0;
+    const stack = [];
+    for (let s = 0; s < total; s++) {
+      if (!mask[s] || label[s] !== -1) continue;
+      let size = 0;
+      stack.length = 0;
+      stack.push(s);
+      label[s] = s;
+      while (stack.length) {
+        const cur = stack.pop();
+        size++;
+        const cx = cur % gw, cy = (cur / gw) | 0;
+        const nb = [];
+        if (cx > 0) nb.push(cur - 1);
+        if (cx < gw - 1) nb.push(cur + 1);
+        if (cy > 0) nb.push(cur - gw);
+        if (cy < gh - 1) nb.push(cur + gw);
+        for (const n of nb) {
+          if (mask[n] && label[n] === -1) { label[n] = s; stack.push(n); }
         }
       }
-      if (minX >= 0) { pts.push([minX, y]); if (maxX !== minX) pts.push([maxX, y]); }
+      if (size > bestSize) { bestSize = size; bestLabel = s; }
     }
-    // Column extremes
-    for (let x = 0; x < w; x += step) {
-      let minY = -1, maxY = -1;
-      for (let y = 0; y < h; y += 1) {
-        const o = (y * w + x) * 4;
-        const lum = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
-        if (lum > thresh) {
-          if (minY < 0) minY = y;
-          maxY = y;
-        }
+    if (bestLabel === -1 || bestSize < total * 0.02) return null;
+
+    // Extreme points of the largest component.
+    let TL = null, TR = null, BR = null, BL = null;
+    for (let gy = 0; gy < gh; gy++) {
+      for (let gx = 0; gx < gw; gx++) {
+        if (label[gy * gw + gx] !== bestLabel) continue;
+        const p = [gx * step, gy * step];
+        if (!TL || p[0] + p[1] < TL[0] + TL[1]) TL = p;
+        if (!BR || p[0] + p[1] > BR[0] + BR[1]) BR = p;
+        if (!TR || p[0] - p[1] > TR[0] - TR[1]) TR = p;
+        if (!BL || p[0] - p[1] < BL[0] - BL[1]) BL = p;
       }
-      if (minY >= 0) { pts.push([x, minY]); if (maxY !== minY) pts.push([x, maxY]); }
     }
-    if (pts.length < 20) return null;
-    let TL = pts[0], TR = pts[0], BR = pts[0], BL = pts[0];
-    for (const p of pts) {
-      if (p[0] + p[1] < TL[0] + TL[1]) TL = p;
-      if (p[0] + p[1] > BR[0] + BR[1]) BR = p;
-      if (p[0] - p[1] > TR[0] - TR[1]) TR = p;
-      if (p[0] - p[1] < BL[0] - BL[1]) BL = p;
-    }
+    if (!TL) return null;
     const quad = [TL, TR, BR, BL];
-    // Sanity: shoelace area should cover a decent part of the frame.
+    // Sanity: shoelace area should cover a decent part of the frame,
+    // but not essentially all of it (that means no screen boundary found).
     let cross = 0;
     for (let i = 0; i < 4; i++) {
       const a = quad[i], b = quad[(i + 1) % 4];
       cross += a[0] * b[1] - b[0] * a[1];
     }
     const area = Math.abs(cross) / 2;
-    if (area < 0.04 * w * h) return null;
+    if (area < 0.04 * w * h || area > 0.96 * w * h) return null;
     return quad;
   }
 

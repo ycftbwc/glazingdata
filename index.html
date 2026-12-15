@@ -95,10 +95,6 @@
             </select>
           </label>
         </div>
-        <label class="field">
-          <span>PIN / passphrase <em>(optional — encrypts the transfer)</em></span>
-          <input id="sendPin" type="password" autocomplete="off" placeholder="Leave empty for no encryption">
-        </label>
         <label class="check"><input id="sendCompress" type="checkbox" checked> Compress when smaller (gzip)</label>
         <label class="check"><input id="sendLoop" type="checkbox" checked> Loop until receiver confirms complete</label>
         <div class="field">
@@ -161,12 +157,9 @@
           </select>
         </label>
       </div>
-      <label class="field">
-        <span>PIN / passphrase <em>(only if the sender encrypted)</em></span>
-        <input id="recvPin" type="password" autocomplete="off" placeholder="Same PIN as sender">
-      </label>
       <div id="colorRecvControls">
         <label class="check"><input id="autoCorners" type="checkbox" checked> Auto-detect screen corners (drag corners to refine)</label>
+        <button id="refineBtn" class="btn secondary" type="button">Refine alignment now</button>
         <label class="field">
           <span>Reject blurry frames above this low-confidence share: <output id="confOut">18%</output></span>
           <input id="confThreshold" type="range" min="2" max="60" value="18">
@@ -291,7 +284,7 @@ The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor 
         <li><strong>Fountain coding:</strong> the payload is cut into blocks and broadcast as endless XOR combinations (LT codes). The receiver needs only enough distinct frames — drops, blur, and glare just mean “wait for the next frame.”</li>
         <li><strong>Perspective sampling:</strong> the receiver maps the screen quad to a flat grid with a homography; corners auto-detect on the bright screen border and can be dragged by hand.</li>
         <li><strong>Animated QR mode:</strong> the same fountain frames ride inside byte-mode QR codes for maximum compatibility.</li>
-        <li><strong>Privacy:</strong> optional PIN/passphrase derives an AES-GCM key (PBKDF2). Nothing leaves the two devices — there is no server.</li>
+        <li><strong>Privacy:</strong> the payload travels only as light between the two devices — there is no server and nothing is uploaded. (Note: it is not encrypted; anyone who can see the screen can read it.)</li>
       </ul>
     </div>
   </section>

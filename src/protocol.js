@@ -3,7 +3,6 @@
   const Glaze = root.Glaze || (root.Glaze = {});
 
   const VERSION = 1;
-  const FLAG_ENCRYPTED = 1;
   const FLAG_COMPRESSED = 2;
   // Frame info header (22 bytes) + crc32(4) = 26 bytes before fountain payload.
   const FRAME_HEADER_LEN = 26;
@@ -51,15 +50,7 @@
     return new Uint8Array(buf);
   }
 
-  async function deriveKey(passphrase, salt) {
-    const base = await crypto.subtle.importKey(
-      'raw', te.encode(String(passphrase)), 'PBKDF2', false, ['deriveKey']);
-    return crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt, iterations: 150000, hash: 'SHA-256' },
-      base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-  }
-
-  // files: [{name, type, data:Uint8Array}]  opts: {pin, compress, kind, textPreview}
+  // files: [{name, type, data:Uint8Array}]  opts: {compress, kind, textPreview}
   // Returns {blob, manifest, flags, totalLen}
   async function prepareBlob(files, opts) {
     opts = opts || {};
@@ -87,32 +78,12 @@
       const gz = await gzip(stream);
       if (gz && gz.length < stream.length) { stream = gz; flags |= FLAG_COMPRESSED; }
     }
-    if (opts.pin) {
-      const salt = crypto.getRandomValues(new Uint8Array(16));
-      const iv = crypto.getRandomValues(new Uint8Array(12));
-      const key = await deriveKey(opts.pin, salt);
-      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, stream));
-      stream = concatBytes([salt, iv, ct]);
-      flags |= FLAG_ENCRYPTED;
-    }
     return { blob: stream, manifest, flags };
   }
 
-  // Reverse of prepareBlob. Returns {manifest, files:[{name,type,data,shaOk}] , stream}
-  async function openBlob(blob, flags, pin) {
+  // Reverse of prepareBlob. Returns {manifest, files:[{name,type,data,shaOk}]}
+  async function openBlob(blob, flags) {
     let stream = blob;
-    if (flags & FLAG_ENCRYPTED) {
-      if (!pin) throw new Error('PIN required to decrypt this transfer');
-      const salt = stream.subarray(0, 16);
-      const iv = stream.subarray(16, 28);
-      const ct = stream.subarray(28);
-      const key = await deriveKey(pin, salt);
-      try {
-        stream = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct));
-      } catch (e) {
-        throw new Error('Decryption failed — wrong PIN/passphrase');
-      }
-    }
     if (flags & FLAG_COMPRESSED) stream = await gunzip(stream);
     if (stream.length < 4) throw new Error('Transfer too short / corrupt');
     const mLen = readU32(stream, 0);
@@ -225,7 +196,7 @@
   }
 
   Glaze.Protocol = {
-    VERSION, FLAG_ENCRYPTED, FLAG_COMPRESSED, FRAME_HEADER_LEN,
+    VERSION, FLAG_COMPRESSED, FRAME_HEADER_LEN,
     concatBytes, u16be, u32be, readU16, readU32, sha256Hex,
     prepareBlob, openBlob,
     packFrame, unpackFrame,

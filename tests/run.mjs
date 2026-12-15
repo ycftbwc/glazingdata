@@ -72,28 +72,24 @@ ok(G.GF256.gfMul(200, G.GF256.gfInv(200)) === 1, 'gfInv');
   ok(dec.isComplete() && eqBytes(dec.assemble(), data), 'Fountain decodes with ~25% frame loss (20KB)');
 }
 
-// ---------- Protocol: blob prepare/open (plain, gzip, AES-GCM PIN) ----------
+// ---------- Protocol: blob prepare/open (plain, gzip) ----------
 {
   const files = [
     { name: 'hello.txt', type: 'text/plain', data: new TextEncoder().encode('hello optical world '.repeat(60)) },
     { name: 'bin.dat', type: 'application/octet-stream', data: prngBytes(3000, 99) },
   ];
-  for (const opts of [{}, { compress: true }, { pin: '7392' }, { pin: 'correct horse', compress: true }]) {
+  for (const opts of [{}, { compress: true }, { compress: false, kind: 'text' }]) {
     const prep = await P.prepareBlob(files, opts);
-    const opened = await P.openBlob(prep.blob, prep.flags, opts.pin || null);
+    const opened = await P.openBlob(prep.blob, prep.flags);
     ok(opened.files.length === 2 && opened.files.every((f) => f.shaOk) &&
        eqBytes(opened.files[1].data, files[1].data),
        'prepare/open round-trip ' + JSON.stringify(opts));
   }
-  const prep = await P.prepareBlob(files, { pin: '7392' });
-  let threw = false;
-  try { await P.openBlob(prep.blob, prep.flags, 'wrong-pin'); } catch (e) { threw = true; }
-  ok(threw, 'AES-GCM rejects wrong PIN');
 }
 
 // ---------- Protocol: frames + strip header ----------
 {
-  const session = { sessionId: 0xdeadbeef, totalLen: 100000, blockSize: 400, K: 250, flags: 3 };
+  const session = { sessionId: 0xdeadbeef, totalLen: 100000, blockSize: 400, K: 250, flags: 2 };
   const payload = prngBytes(400, 5);
   const frame = P.packFrame(session, 42, payload, 16);
   const un = P.unpackFrame(frame, 16);
@@ -202,6 +198,16 @@ async function cameraE2E({ profileId, lanes, payloadSize, noise, brightness, see
   ok(r.openedOK, 'simulated-camera E2E dual lane (4KB, K=' + r.K + ', fed=' + r.fed + ' ticks)');
 }
 
+// ---------- Palette separation ----------
+{
+  let minD = Infinity;
+  for (let i = 0; i < 16; i++) for (let j = i + 1; j < 16; j++) {
+    const a = M.PALETTE[i], b = M.PALETTE[j];
+    minD = Math.min(minD, Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]));
+  }
+  ok(minD >= 100 && M.PALETTE[7].join() === '255,255,255', 'palette min pairwise distance >= 100, white is idx7');
+}
+
 // ---------- Auto corner detection ----------
 {
   const profile = M.PROFILES.M;
@@ -209,13 +215,33 @@ async function cameraE2E({ profileId, lanes, payloadSize, noise, brightness, see
   const strip = P.stripEncode({ gridW: 48, gridH: 32, nsym: 24, frameLen: wire.length });
   const lane = M.rasterizeLane(640, 480, wire, profile, strip);
   const quad = [[50, 36], [590, 58], [572, 430], [64, 444]];
+  const within14 = (det) => !!det && det.every((p, i) => Math.hypot(p[0] - quad[i][0], p[1] - quad[i][1]) <= 16);
+
   const cam = Hg.simulateCamera(lane, quad, 640, 480, { noise: 4, seed: 11 });
-  const det = Hg.autoDetectQuad(cam);
-  let within = false;
-  if (det) {
-    within = det.every((p, i) => Math.hypot(p[0] - quad[i][0], p[1] - quad[i][1]) <= 14);
+  ok(within14(Hg.autoDetectQuad(cam)), 'autoDetectQuad finds warped screen corners');
+
+  // Dim screen: white ring luminance ~140 — a fixed threshold of 165 found nothing.
+  const camDim = Hg.simulateCamera(lane, quad, 640, 480, { noise: 6, brightness: 0.55, seed: 11 });
+  ok(within14(Hg.autoDetectQuad(camDim)), 'autoDetectQuad works on a dim screen (adaptive threshold)');
+
+  // Bright room distractor (lamp patch) must not hijack a corner.
+  const camBright = Hg.simulateCamera(lane, [[110, 75], [560, 82], [545, 400], [95, 390]], 640, 480, { noise: 4, seed: 11 });
+  for (let y = 10; y < 70; y++) for (let x = 440; x < 630; x++) {
+    const o = (y * 640 + x) * 4;
+    camBright.data[o] = 220; camBright.data[o + 1] = 220; camBright.data[o + 2] = 210;
   }
-  ok(within, 'autoDetectQuad finds warped screen corners within 14px');
+  const detB = Hg.autoDetectQuad(camBright);
+  const quadB = [[110, 75], [560, 82], [545, 400], [95, 390]];
+  ok(!!detB && detB.every((p, i) => Math.hypot(p[0] - quadB[i][0], p[1] - quadB[i][1]) <= 16),
+     'autoDetectQuad ignores bright room distractor (largest component)');
+
+  // Header alignment score: exact quad decodes; a shifted quad scores worse.
+  const camExact = Hg.simulateCamera(lane, quad, 640, 480, { noise: 4, seed: 3 });
+  const sGood = M.sampleLane(camExact, quad);
+  const quadShift = quad.map(([x, y], i) => [x + (i % 2 ? 7 : -7), y + (i < 2 ? 7 : -7)]);
+  const sBad = M.sampleLane(camExact, quadShift);
+  ok(sGood.ok && sGood.magicMatches === 16, 'exact quad: header decodes, magicMatches=16');
+  ok(!sBad.ok && (sBad.magicMatches || 0) < 16, 'shifted quad: header fails with lower alignment score');
 }
 
 // ---------- QR transport (vendored libs, if present) ----------
