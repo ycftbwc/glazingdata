@@ -233,7 +233,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   border-radius: 12px;
   overflow: hidden;
   aspect-ratio: 4 / 3;
-  margin: .8rem 0;
+  margin: .8rem auto;
 }
 .camwrap video, .camwrap canvas {
   position: absolute; inset: 0;

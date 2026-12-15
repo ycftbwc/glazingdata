@@ -32,7 +32,7 @@
         <h2>1 · Choose what to send</h2>
         <div id="dropzone" class="dropzone" tabindex="0">
           <p><strong>Drop files here</strong> or click to browse</p>
-          <p class="hint">Multiple files, a whole folder, or a text message.</p>
+          <p class="hint">Multiple files, a whole folder, or a text message. Images are auto-converted to small AVIF (max 1280px) for faster sending.</p>
           <input id="fileInput" type="file" multiple hidden>
           <input id="folderInput" type="file" webkitdirectory directory multiple hidden>
         </div>
@@ -161,7 +161,12 @@
       </div>
       <div id="colorRecvControls">
         <label class="check"><input id="autoCorners" type="checkbox" checked> Auto-detect screen corners (drag corners to refine)</label>
-        <button id="refineBtn" class="btn secondary" type="button">Refine alignment now</button>
+        <label class="check"><input id="blendFrames" type="checkbox" checked> Average consecutive frames <em>(helps flickery/PWM screens; auto-skips when the picture changes)</em></label>
+        <div class="row gap">
+          <button id="refineBtn" class="btn secondary" type="button">Refine alignment now</button>
+          <button id="rotateBtn" class="btn secondary" type="button">Rotate frame: 0°</button>
+        </div>
+        <p class="hint">Phone on its side? Landscape works as-is; if the camera feed itself arrives sideways, tap Rotate until the rectified preview looks upright.</p>
         <label class="field">
           <span>Reject blurry frames above this low-confidence share: <output id="confOut">18%</output></span>
           <input id="confThreshold" type="range" min="2" max="60" value="18">

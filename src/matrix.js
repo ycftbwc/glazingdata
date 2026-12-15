@@ -26,6 +26,14 @@
     return Math.floor(profile.gridW * profile.gridH / 2);
   }
 
+  // Lane aspect ratio (width/height) that makes data cells square.
+  // Rendering lanes at any other aspect stretches cells (wasting camera
+  // resolution in one axis); the sender stage should use lanes*this.
+  function laneAspect(profile) {
+    const D = LAYOUT.data;
+    return ((D.y1 - D.y0) / profile.gridH) / ((D.x1 - D.x0) / profile.gridW);
+  }
+
   // Lane layout in unit-square fractions.
   const LAYOUT = {
     ring: 0.03,               // white outer ring thickness (auto-detect)
@@ -246,7 +254,7 @@
   }
 
   Glaze.Matrix = {
-    PALETTE, PALETTE_CSS, PROFILES, capacityBytes, LAYOUT,
+    PALETTE, PALETTE_CSS, PROFILES, capacityBytes, laneAspect, LAYOUT,
     laneRects, renderLaneCtx, rasterizeLane, classifyColor, luminance, sampleLane,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : self);

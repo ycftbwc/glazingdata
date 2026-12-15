@@ -216,7 +216,8 @@
       const li = document.createElement('li');
       li.innerHTML = '<span class="fname"></span><span class="meta"></span><button class="rm" title="Remove">×</button>';
       li.querySelector('.fname').textContent = f.name;
-      li.querySelector('.meta').textContent = fmtBytes(f.size);
+      li.querySelector('.meta').textContent =
+        (f.pending ? 'converting… ' : fmtBytes(f.size)) + (f.note ? ' · ' + f.note : '');
       li.querySelector('.rm').addEventListener('click', () => { sendFiles.splice(i, 1); renderSendList(); });
       ul.appendChild(li);
     });
@@ -225,9 +226,71 @@
       (sendFiles.length ? sendFiles.length + ' file(s), ' + fmtBytes(total) : 'No files yet.') +
       (textLen ? '  ·  text message ' + fmtBytes(textLen) : '');
   }
+  // Images are auto-transcoded to the smallest usable AVIF (max 1280px
+  // long edge, quality 0.45) so photos/screenshots cross the optical link
+  // in a fraction of their original size. Falls back to WebP, then JPEG,
+  // and keeps the original file if nothing comes out smaller.
+  function replaceExt(name, ext) {
+    const slash = name.lastIndexOf('/');
+    const dot = name.lastIndexOf('.');
+    return (dot > slash ? name.slice(0, dot) : name) + '.' + ext;
+  }
+  async function transcodeImage(entry) {
+    const f = entry.file;
+    if (!f || !/^image\//.test(f.type || '')) return null;
+    if (f.type === 'image/gif' || f.type === 'image/svg+xml') return null; // keep animation/vector originals
+    if (f.type === 'image/avif' && f.size < 300 * 1024) return null; // already small AVIF
+    let bmp = null;
+    try { bmp = await createImageBitmap(f); } catch (e) { return null; }
+    try {
+      const maxDim = 1280;
+      const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
+      const w = Math.max(1, Math.round(bmp.width * scale));
+      const h = Math.max(1, Math.round(bmp.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(bmp, 0, 0, w, h);
+      const attempts = [
+        ['image/avif', 0.45, 'avif'],
+        ['image/webp', 0.5, 'webp'],
+        ['image/jpeg', 0.6, 'jpg'],
+      ];
+      for (const [type, q, ext] of attempts) {
+        let blob = null;
+        try { blob = await new Promise((res) => canvas.toBlob(res, type, q)); } catch (e) { /* next */ }
+        // toBlob silently falls back to PNG for unsupported types; reject those.
+        if (!blob || blob.type !== type) continue;
+        if (blob.size < f.size || scale < 1) {
+          const data = new Uint8Array(await blob.arrayBuffer());
+          return { data, type, ext, origSize: f.size };
+        }
+      }
+      return null;
+    } finally {
+      if (bmp && bmp.close) bmp.close();
+    }
+  }
   function addFileObjects(fileList) {
     for (const f of fileList) {
-      sendFiles.push({ name: f.webkitRelativePath || f.name, type: f.type || 'application/octet-stream', size: f.size, file: f });
+      const entry = { name: f.webkitRelativePath || f.name, type: f.type || 'application/octet-stream', size: f.size, file: f };
+      sendFiles.push(entry);
+      if (/^image\//.test(f.type || '') && f.type !== 'image/gif' && f.type !== 'image/svg+xml') {
+        entry.pending = true;
+        transcodeImage(entry).then((res) => {
+          entry.pending = false;
+          if (res && sendFiles.includes(entry)) {
+            entry.data = res.data;
+            entry.type = res.type;
+            entry.size = res.data.length;
+            entry.name = replaceExt(entry.name, res.ext);
+            entry.note = res.ext.toUpperCase() + ' · was ' + fmtBytes(res.origSize);
+          }
+          renderSendList();
+        }).catch(() => { entry.pending = false; renderSendList(); });
+      }
     }
     renderSendList();
   }
@@ -300,6 +363,24 @@
       flags: prepared.flags,
     };
     return { prepared, session, encoder: new G.Fountain.FountainEncoder(prepared.blob, blockSize, session.sessionId) };
+  }
+
+  // Stage aspect for square cells (color) or square QR tiles: lanes side
+  // by side, each lane at its square-cell aspect. A fixed 3:2 stage
+  // stretched cells ~1.4x vertically, wasting camera resolution.
+  function applyStageAspect() {
+    const stage = $('sendStage');
+    let aspect;
+    if (sendState.session && sendState.running) {
+      aspect = sendState.mode === 'color'
+        ? M.laneAspect(sendState.profile) * sendState.lanes
+        : sendState.lanes;
+    } else if (getSendMode() === 'color') {
+      aspect = M.laneAspect(M.PROFILES[$('gridProfile').value]) * parseInt($('sendLanes').value, 10);
+    } else {
+      aspect = parseInt($('sendLanes').value, 10);
+    }
+    stage.style.aspectRatio = aspect.toFixed(4);
   }
 
   function sizeSendCanvas() {
@@ -434,8 +515,9 @@
     const text = $('textMessage').value;
     const entries = [];
     for (const f of sendFiles) {
-      const data = new Uint8Array(await f.file.arrayBuffer());
-      entries.push({ name: f.name, type: f.type, size: f.size, data });
+      // Transcoded images carry their converted bytes in f.data.
+      const data = f.data ? f.data : new Uint8Array(await f.file.arrayBuffer());
+      entries.push({ name: f.name, type: f.type, size: data.length, data });
     }
     let kind = 'files';
     if (text.trim()) {
@@ -491,6 +573,7 @@
       ' · ' + fmtBytes(entries.reduce((a, e) => a + e.size, 0)) +
       ' · ' + built.session.K + ' blocks · ' + lanes + ' lane(s) · ' + fps + ' fps' +
       (built.session.flags & P.FLAG_COMPRESSED ? ' · compressed' : '');
+    applyStageAspect();
     sizeSendCanvas();
     requestWakeLock();
     startSenderClock();
@@ -527,6 +610,7 @@
     stripFails: 0, lastRefineAt: 0, wantRefine: false, refinedForFailKey: '',
     knownParams: null, smoothRefs: null, smoothSession: null,
     headerOk: 0, bypassFails: 0, qrCanvas: null,
+    rotate: 0, prevFrame: null,
   };
   recvState.core = new ReceiverCore(onReceiveComplete);
 
@@ -547,6 +631,39 @@
       $('rStatRate').textContent = fmtRate(core.wireBytes / sec);
     }
   }
+
+  // Corners are stored in *processing* (possibly rotated) frame fractions;
+  // the overlay shows them in unrotated display fractions. These convert
+  // between the two for the current rotation (clockwise degrees).
+  function procToDisplay(p) {
+    switch (recvState.rotate) {
+      case 90: return [p[1], 1 - p[0]];
+      case 180: return [1 - p[0], 1 - p[1]];
+      case 270: return [1 - p[1], p[0]];
+      default: return p;
+    }
+  }
+  function displayToProc(p) {
+    switch (recvState.rotate) {
+      case 90: return [1 - p[1], p[0]];
+      case 180: return [1 - p[0], 1 - p[1]];
+      case 270: return [p[1], 1 - p[0]];
+      default: return p;
+    }
+  }
+  // Size the camera box to the actual video aspect (landscape phones get a
+  // wide box, portrait a tall one), capped by viewport height.
+  function layoutCamwrap() {
+    const v = $('camVideo');
+    if (!v.videoWidth) return;
+    const wrap = document.querySelector('.camwrap');
+    const ar = v.videoWidth / v.videoHeight;
+    wrap.style.aspectRatio = v.videoWidth + ' / ' + v.videoHeight;
+    const maxW = Math.floor(window.innerHeight * 0.78 * ar);
+    wrap.style.width = 'min(100%, ' + maxW + 'px)';
+    drawOverlay();
+  }
+  $('camVideo').addEventListener('loadedmetadata', layoutCamwrap);
 
   function contentRect() {
     const video = $('camVideo');
@@ -570,7 +687,10 @@
     const cr = contentRect();
     const wr = overlay.getBoundingClientRect();
     const ox = cr.x - wr.left, oy = cr.y - wr.top;
-    const pts = recvState.corners.map((c) => [ox + c[0] * cr.w, oy + c[1] * cr.h]);
+    const pts = recvState.corners.map((c) => {
+      const d = procToDisplay(c);
+      return [ox + d[0] * cr.w, oy + d[1] * cr.h];
+    });
     ctx.strokeStyle = '#3fb950';
     ctx.lineWidth = 2.5;
     ctx.beginPath();
@@ -589,10 +709,11 @@
 
   function overlayPointer(e) {
     const cr = contentRect();
-    return [
+    const disp = [
       Math.max(0, Math.min(1, (e.clientX - cr.x) / cr.w)),
       Math.max(0, Math.min(1, (e.clientY - cr.y) / cr.h)),
     ];
+    return displayToProc(disp);
   }
   const overlayEl = $('camOverlay');
   overlayEl.addEventListener('pointerdown', (e) => {
@@ -658,6 +779,7 @@
       const video = $('camVideo');
       video.srcObject = stream;
       await video.play();
+      layoutCamwrap();
       await listCameras();
       $('startCamBtn').disabled = true;
       $('stopCamBtn').disabled = false;
@@ -772,20 +894,70 @@
     return false;
   }
   $('refineBtn').addEventListener('click', () => { recvState.wantRefine = true; });
+  $('rotateBtn').addEventListener('click', () => {
+    recvState.rotate = (recvState.rotate + 90) % 360;
+    $('rotateBtn').textContent = 'Rotate frame: ' + recvState.rotate + '°';
+    recvState.corners = [[0.08, 0.08], [0.92, 0.08], [0.92, 0.92], [0.08, 0.92]];
+    recvState.userDragged = false;
+    recvState.lastHashByLane = {};
+    recvState.prevFrame = null;
+    drawOverlay();
+    setRecvStatus('Processing frame rotated ' + recvState.rotate + '°. Auto-detect will re-find the screen.');
+  });
 
   function processCameraFrame() {
     const video = $('camVideo');
     if (!video || video.readyState < 2 || !video.videoWidth) return;
     const mode = getRecvMode();
     const proc = recvState.processCanvas;
-    const pw = 1024;
-    const ph = Math.round(pw * video.videoHeight / video.videoWidth);
-    if (proc.width !== pw || proc.height !== ph) { proc.width = pw; proc.height = ph; }
+    const bw = 1024;
+    const bh = Math.round(bw * video.videoHeight / video.videoWidth);
+    const rot = recvState.rotate;
+    // Processing image dimensions (swapped when rotated 90/270).
+    const pw = (rot === 90 || rot === 270) ? bh : bw;
+    const ph = (rot === 90 || rot === 270) ? bw : bh;
+    if (proc.width !== pw || proc.height !== ph) {
+      proc.width = pw; proc.height = ph;
+      recvState.prevFrame = null;
+    }
     const pctx = proc.getContext('2d', { willReadFrequently: true });
-    pctx.drawImage(video, 0, 0, pw, ph);
+    pctx.setTransform(1, 0, 0, 1, 0, 0);
+    pctx.fillStyle = '#000';
+    pctx.fillRect(0, 0, pw, ph);
+    if (rot === 90) { pctx.translate(pw, 0); pctx.rotate(Math.PI / 2); }
+    else if (rot === 180) { pctx.translate(pw, ph); pctx.rotate(Math.PI); }
+    else if (rot === 270) { pctx.translate(0, ph); pctx.rotate(-Math.PI / 2); }
+    pctx.drawImage(video, 0, 0, bw, bh);
+    pctx.setTransform(1, 0, 0, 1, 0, 0);
     let img;
     try { img = pctx.getImageData(0, 0, pw, ph); } catch (e) { return; }
     recvState.tick++;
+
+    // Temporal blending (color mode): average with the previous camera
+    // frame when the picture barely changed. PWM banding phase drifts
+    // between camera frames, so averaging cancels much of it; the change
+    // gate prevents ghosting when the sender actually switched frames.
+    if (mode === 'color' && $('blendFrames').checked) {
+      const cur = img.data;
+      const prev = recvState.prevFrame;
+      if (prev && prev.length === cur.length) {
+        let diff = 0, n = 0;
+        for (let i = 0; i < cur.length; i += 48) {
+          diff += Math.abs(cur[i] - prev[i]) + Math.abs(cur[i + 1] - prev[i + 1]) + Math.abs(cur[i + 2] - prev[i + 2]);
+          n += 3;
+        }
+        if (n && diff / n < 16) {
+          for (let i = 0; i < cur.length; i += 4) {
+            cur[i] = Math.round(cur[i] * 0.55 + prev[i] * 0.45);
+            cur[i + 1] = Math.round(cur[i + 1] * 0.55 + prev[i + 1] * 0.45);
+            cur[i + 2] = Math.round(cur[i + 2] * 0.55 + prev[i + 2] * 0.45);
+          }
+        }
+      }
+      recvState.prevFrame = new Uint8ClampedArray(cur);
+    } else {
+      recvState.prevFrame = null;
+    }
 
     // Auto corners periodically until the user drags.
     if (mode === 'color' && $('autoCorners').checked && !recvState.userDragged && recvState.tick % 5 === 0) {
@@ -1149,7 +1321,7 @@
   renderHistory();
   updateRecvStats();
   drawOverlay();
-  window.addEventListener('resize', drawOverlay);
+  window.addEventListener('resize', layoutCamwrap);
   if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
     navigator.mediaDevices.enumerateDevices().then(listCameras).catch(() => {});
   }
