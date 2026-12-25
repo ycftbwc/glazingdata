@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>GlazingData — send files screen-to-camera</title>
-<meta name="description" content="LocalSend-style file transfer by light: a screen shows fast color-matrix codes, a camera reads them. No network, account, or cable.">
-<link rel="stylesheet" href="styles.css">
+<meta name="description" content="LocalSend-style file transfer by light: Matrix v2 (4-corner finders + Golay + per-row pilots) and Turbo QR (Base45 + BarcodeDetector). No network, account, or cable.">
+<link rel="stylesheet" href="styles.css?v=2">
 </head>
 <body>
 <header class="topbar">
@@ -32,14 +32,15 @@
         <h2>1 · Choose what to send</h2>
         <div id="dropzone" class="dropzone" tabindex="0">
           <p><strong>Drop files here</strong> or click to browse</p>
-          <p class="hint">Multiple files, a whole folder, or a text message. Images are auto-converted to small AVIF (max 1280px) for faster sending.</p>
+          <p class="hint">Multiple files, a whole folder, or a text message. No account or internet needed.</p>
           <input id="fileInput" type="file" multiple hidden>
           <input id="folderInput" type="file" webkitdirectory directory multiple hidden>
         </div>
-        <div class="row gap">
+        <div class="row gap" style="margin-top:.6rem">
           <button id="pickFolderBtn" class="btn secondary" type="button">Choose folder</button>
           <button id="demoTextBtn" class="btn secondary" type="button">Load demo text</button>
         </div>
+        <label class="check"><input id="autoAvif" type="checkbox" checked> Auto-shrink images to small AVIF (max 1280px, WebP/JPEG fallback)</label>
         <label class="field">
           <span>Text message (sent as a file)</span>
           <textarea id="textMessage" rows="3" placeholder="Type a message, link, or code to shine to the other device…"></textarea>
@@ -51,72 +52,103 @@
       <div class="card">
         <h2>2 · Transport settings</h2>
         <div class="field">
-          <span>Mode</span>
-          <div class="segmented" id="sendModeSeg">
-            <button type="button" data-value="color" class="active">Color matrix · fastest</button>
-            <button type="button" data-value="qr">Animated QR</button>
+          <span>Quick presets</span>
+          <div class="preset-bar" id="quickPresets">
+            <button type="button" class="chip" data-preset="reliable-qr">Reliable QR</button>
+            <button type="button" class="chip" data-preset="fast-qr2">Fast 2× QR</button>
+            <button type="button" class="chip active" data-preset="matrix-4c">4-Color Matrix</button>
+            <button type="button" class="chip" data-preset="matrix-8c">Turbo 8-Color</button>
+            <button type="button" class="chip" data-preset="matrix-max">Max Speed</button>
           </div>
         </div>
-        <div class="row2">
-          <label class="field" id="profileField">
-            <span>Grid size (must match receiver profile)</span>
-            <select id="gridProfile">
-              <option value="XS">XS 28×20 — most forgiving</option>
-              <option value="S" selected>Small 36×24 — far / shaky</option>
-              <option value="M">Medium 48×32</option>
-              <option value="L">Large 64×40</option>
-              <option value="XL">XL 84×52 — close &amp; steady</option>
-            </select>
-          </label>
+        <div class="field">
+          <span>Mode</span>
+          <div class="segmented" id="sendModeSeg">
+            <button type="button" data-value="color" class="active">Matrix v2 · fastest</button>
+            <button type="button" data-value="qr">Turbo QR · Base45</button>
+          </div>
+        </div>
+
+        <div id="matrixControls">
+          <div class="row2">
+            <label class="field">
+              <span>Grid size <em>(auto-detected by receiver)</em></span>
+              <select id="gridProfile">
+                <option value="0">XS 36×14 — most forgiving</option>
+                <option value="1" selected>Small 48×20 — far / shaky</option>
+                <option value="2">Medium 64×28</option>
+                <option value="3">Large 84×38</option>
+                <option value="4">XL 104×48 — close &amp; steady</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Error correction</span>
+              <select id="sendEcc">
+                <option value="0">Low (RS 16) — fastest</option>
+                <option value="1" selected>Balanced (RS 28)</option>
+                <option value="2">High (RS 44) — noisy / far</option>
+                <option value="3">Max (RS 64) — worst links</option>
+              </select>
+            </label>
+          </div>
           <label class="field">
-            <span>Parallel lanes / tiles</span>
-            <select id="sendLanes">
-              <option value="1">1</option>
-              <option value="2">2</option>
-              <option value="4">4</option>
+            <span>Color modulation <em>(auto-detected from Golay header)</em></span>
+            <select id="sendModulation">
+              <option value="0">Black &amp; white (1 bit/cell) — ultra robust</option>
+              <option value="1" selected>4 colors (2 bits/cell) — best balance</option>
+              <option value="2">8 colors (3 bits/cell) — fast, RGB cube</option>
+              <option value="3">16 colors (4 bits/cell) — max density</option>
             </select>
           </label>
         </div>
-        <label class="field" id="modField">
-          <span>Color modulation <em>(receiver auto-detects this from the header)</em></span>
-          <select id="sendModulation">
-            <option value="0">16 colors — fastest, needs accurate color</option>
-            <option value="1">4 colors — sturdier</option>
-            <option value="2" selected>Black &amp; white — most robust (like QR, but bigger cells)</option>
-          </select>
-        </label>
+
+        <div id="qrControls" style="display:none">
+          <div class="row2">
+            <label class="field">
+              <span>QR tiles</span>
+              <select id="qrTiles">
+                <option value="1" selected>1 tile</option>
+                <option value="2">2 tiles (2×1)</option>
+                <option value="4">4 tiles (2×2)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>QR frame size <em>(Base45 Alphanumeric, EC L)</em></span>
+              <select id="qrSize">
+                <option value="140">140 B — Ultra-Reliable (V7)</option>
+                <option value="220" selected>220 B — Reliable (V9)</option>
+                <option value="320">320 B — Balanced (V11)</option>
+                <option value="500">500 B — Dense (V15)</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
         <div class="row2">
           <label class="field">
             <span>Display rate</span>
             <select id="sendFps">
               <option value="5">5 fps — very forgiving</option>
+              <option value="8">8 fps</option>
               <option value="10">10 fps</option>
-              <option value="15" selected>15 fps</option>
+              <option value="12" selected>12 fps — balanced</option>
+              <option value="15">15 fps</option>
+              <option value="20">20 fps</option>
+              <option value="24">24 fps</option>
               <option value="30">30 fps</option>
               <option value="60">60 fps</option>
             </select>
           </label>
-          <label class="field" id="eccField">
-            <span>Error correction</span>
-            <select id="sendEcc">
-              <option value="12">Low — fastest, clean view</option>
-              <option value="24" selected>Balanced</option>
-              <option value="40">High — noisy / far</option>
-            </select>
-          </label>
+          <div class="field">
+            <span>Estimated display rate</span>
+            <div id="sendEstRate" class="est-badge">—</div>
+          </div>
         </div>
-        <label class="field" id="qrSizeField" style="display:none">
-          <span>QR frame size <em>(smaller = far more reliable, slower)</em></span>
-          <select id="qrSize">
-            <option value="220" selected>Reliable — small codes, big modules</option>
-            <option value="500">Balanced</option>
-            <option value="900">Dense — fast on good cameras</option>
-          </select>
-        </label>
+
         <label class="check"><input id="sendCompress" type="checkbox" checked> Compress when smaller (gzip)</label>
         <label class="check"><input id="sendLoop" type="checkbox" checked> Loop until receiver confirms complete</label>
         <div class="field">
-          <span>Favorite profiles</span>
+          <span>Saved profiles</span>
           <div class="row gap">
             <select id="presetSelect"><option value="">— none saved —</option></select>
             <button id="savePresetBtn" class="btn secondary" type="button">Save current</button>
@@ -124,7 +156,7 @@
           </div>
         </div>
         <button id="startSendBtn" class="btn primary big" type="button">Start sending</button>
-        <p class="hint">Tip: press <strong>Fullscreen</strong> while sending and hold the phone 25–50 cm away, steady. What matters is the <em>physical</em> size of each QR module/cell on your monitor (window size on screen ÷ modules per code), not the pixel resolution — a half-screen window on a 4K monitor still makes tiny modules. Modest screens/cameras? XS/Small grid, Black &amp; white, 10–15 fps, QR “Reliable” size; raise speed only once frames flow steadily.</p>
+        <p class="hint">Tip: press <strong>Fullscreen</strong> and turn screen brightness up. Receiver needs zero matching settings — just open Receive and point the camera at the screen.</p>
       </div>
     </div>
 
@@ -149,51 +181,52 @@
         <div><span>Stream progress*</span><strong id="statSeq">—</strong></div>
       </div>
       <div class="progress"><div id="sendProgressBar"></div></div>
-      <p class="hint">* estimated from frames shown; the receiver shows exact progress. The stream loops fountain-coded frames until you stop it — the receiver needs any enough subset, not every frame.</p>
+      <p class="hint">* estimated from frames shown; the receiver shows exact progress. Fountain coding lets the receiver finish with any enough subset — even if it starts watching mid-stream.</p>
     </div>
   </section>
 
   <!-- ============================== RECEIVE ============================== -->
   <section id="tab-receive" class="tab-panel">
     <div class="card">
-      <h2>Camera receiver</h2>
-      <div class="segmented" id="recvModeSeg">
-        <button type="button" data-value="color" class="active">Color matrix</button>
-        <button type="button" data-value="qr">Animated QR</button>
+      <div class="stage-head">
+        <h2>Camera receiver</h2>
+        <span id="recvEngineBadge" class="engine-badge">Auto · Idle</span>
       </div>
-      <div class="row2" style="margin-top:1rem">
+      <div class="segmented" id="recvModeSeg">
+        <button type="button" data-value="auto" class="active">Auto (recommended)</button>
+        <button type="button" data-value="color">Matrix v2</button>
+        <button type="button" data-value="qr">Turbo QR</button>
+      </div>
+      <div class="row2" style="margin-top:.8rem">
         <label class="field">
           <span>Camera</span>
           <select id="cameraSelect"><option value="">(start camera to list devices)</option></select>
         </label>
-        <label class="field" id="lanesField">
-          <span>Lanes (match sender)</span>
-          <select id="recvLanes">
-            <option value="1" selected>1</option>
-            <option value="2">2</option>
-            <option value="4">4</option>
-          </select>
-        </label>
-      </div>
-      <div id="colorRecvControls">
-        <label class="check"><input id="autoCorners" type="checkbox" checked> Auto-detect screen corners (drag corners to refine)</label>
-        <label class="check"><input id="blendFrames" type="checkbox" checked> Average consecutive frames <em>(helps flickery/PWM screens; auto-skips when the picture changes)</em></label>
-        <div class="row gap">
-          <button id="refineBtn" class="btn secondary" type="button">Refine alignment now</button>
-          <button id="rotateBtn" class="btn secondary" type="button">Rotate frame: 0°</button>
+        <div class="field">
+          <span>Controls</span>
+          <div class="row gap">
+            <button id="startCamBtn" class="btn primary" type="button">Start camera</button>
+            <button id="stopCamBtn" class="btn secondary" type="button" disabled>Stop camera</button>
+            <button id="resetRecvBtn" class="btn secondary" type="button">Reset</button>
+          </div>
         </div>
-        <p class="hint">Phone on its side? Landscape works as-is; if the camera feed itself arrives sideways, tap Rotate until the rectified preview looks upright.</p>
-        <label class="field">
-          <span>Reject blurry frames above this low-confidence share: <output id="confOut">18%</output></span>
-          <input id="confThreshold" type="range" min="2" max="60" value="18">
+      </div>
+
+      <div id="camHwControls" class="hw-controls" hidden>
+        <label class="field" id="zoomWrap" hidden>
+          <span>Camera zoom: <output id="zoomOut">1.0×</output></span>
+          <input id="zoomRange" type="range" min="1" max="4" step="0.1" value="1">
         </label>
+        <div class="field" id="exposureWrap" hidden>
+          <span>Exposure compensation: <output id="exposureOut">0.0 EV</output></span>
+          <div class="row gap">
+            <input id="exposureRange" type="range" min="-2" max="2" step="0.25" value="0" style="flex:1">
+            <button id="antiGlareBtn" class="btn secondary" type="button">-1 EV</button>
+          </div>
+        </div>
       </div>
-      <div class="row gap">
-        <button id="startCamBtn" class="btn primary" type="button">Start camera</button>
-        <button id="stopCamBtn" class="btn secondary" type="button" disabled>Stop camera</button>
-        <button id="resetRecvBtn" class="btn secondary" type="button">Reset reception</button>
-      </div>
-      <p class="hint" id="recvHint">Point the camera at the sender screen and fill the frame with it — corners auto-detect, refine, and lock on their own. Dragging is only a fallback.</p>
+
+      <p class="hint" id="recvHint">Point the camera at the sender screen — corners, rotation, grid size, modulation, and QR tiles are all detected automatically. Portrait or landscape both work.</p>
 
       <div class="camwrap">
         <video id="camVideo" playsinline muted></video>
@@ -202,7 +235,7 @@
       <div class="stats">
         <div><span>Frames accepted</span><strong id="rStatAccepted">0</strong></div>
         <div><span>Blocks solved</span><strong id="rStatSolved">—</strong></div>
-        <div><span>RS bytes corrected</span><strong id="rStatRs">0</strong></div>
+        <div><span>RS bytes fixed</span><strong id="rStatRs">0</strong></div>
         <div><span>Throughput</span><strong id="rStatRate">—</strong></div>
       </div>
       <div class="progress"><div id="recvProgressBar"></div></div>
@@ -210,8 +243,10 @@
       <div class="row2">
         <div>
           <h3>Rectified preview</h3>
-          <canvas id="rectPreview" width="240" height="160" class="preview"></canvas>
-          <p class="hint" id="rectPreviewHint">Shows what the decoder sees in each color cell.</p>
+          <canvas id="rectPreview" width="240" height="120" class="preview"></canvas>
+          <p class="hint" id="rectPreviewHint">Shows the decoded cell grid (Matrix v2) or QR preview.</p>
+          <h3>Block map</h3>
+          <canvas id="blockMapCanvas" width="320" height="64" class="preview"></canvas>
         </div>
         <div>
           <h3>Received files</h3>
@@ -234,47 +269,57 @@
   <section id="tab-simulate" class="tab-panel">
     <div class="grid2">
       <div class="card">
-        <h2>Loopback simulator</h2>
-        <p class="hint">No second device? This fakes a camera: the sender’s color frames are warped in perspective, dimmed, and noised, then decoded by the exact same receiver code.</p>
+        <h2>Loopback simulator (Matrix v2)</h2>
+        <p class="hint">No second device? Sender frames are warped in perspective, dimmed, banded, glared, and noised, then found with the real 4-corner finder detector and decoded end-to-end.</p>
         <label class="field">
           <span>Demo payload</span>
-          <textarea id="simText" rows="6">GlazingData loopback test.
-The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs.
-0123456789 — this text travels as light through a simulated perspective warp.</textarea>
+          <textarea id="simText" rows="5">GlazingData v2 loopback test.
+4-corner fiducial finders, Golay(24,12) headers, per-row B/W pilots, erasure-assisted RS, and incremental OFG fountain coding.
+0123456789 — travelling purely as simulated light.</textarea>
         </label>
         <div class="row2">
           <label class="field">
             <span>Grid</span>
             <select id="simProfile">
-              <option value="XS">XS 28×20</option>
-              <option value="S">Small 36×24</option>
-              <option value="M" selected>Medium 48×32</option>
-              <option value="L">Large 64×40</option>
+              <option value="0">XS 36×14</option>
+              <option value="1">Small 48×20</option>
+              <option value="2" selected>Medium 64×28</option>
+              <option value="3">Large 84×38</option>
             </select>
           </label>
           <label class="field">
-            <span>Lanes</span>
-            <select id="simLanes"><option value="1" selected>1</option><option value="2">2</option></select>
+            <span>Modulation</span>
+            <select id="simModulation">
+              <option value="0">B/W (1 bit/cell)</option>
+              <option value="1" selected>4-Color (2 bits/cell)</option>
+              <option value="2">8-Color (3 bits/cell)</option>
+              <option value="3">16-Color (4 bits/cell)</option>
+            </select>
           </label>
         </div>
         <label class="field">
-          <span>Simulated fps: <output id="simFpsOut">10</output></span>
-          <input id="simFps" type="range" min="2" max="30" value="10">
+          <span>Simulated fps: <output id="simFpsOut">12</output></span>
+          <input id="simFps" type="range" min="2" max="30" value="12">
         </label>
         <label class="field">
           <span>Camera noise: <output id="simNoiseOut">14</output></span>
-          <input id="simNoise" type="range" min="0" max="45" value="14">
+          <input id="simNoise" type="range" min="0" max="40" value="14">
         </label>
         <label class="field">
-          <span>Brightness: <output id="simBrightOut">0.85</output></span>
-          <input id="simBright" type="range" min="45" max="130" value="85">
+          <span>Brightness: <output id="simBrightOut">0.78</output></span>
+          <input id="simBright" type="range" min="45" max="125" value="78">
         </label>
+        <label class="field">
+          <span>PWM row banding: <output id="simBandingOut">0.30</output></span>
+          <input id="simBanding" type="range" min="0" max="55" value="30">
+        </label>
+        <label class="check"><input id="simRotate90" type="checkbox"> Rotate camera 90° (sideways phone test)</label>
         <button id="runSimBtn" class="btn primary big" type="button">Run loopback</button>
         <button id="stopSimBtn" class="btn danger" type="button" hidden>Stop</button>
       </div>
       <div class="card">
         <h2>Simulated camera view</h2>
-        <canvas id="simCanvas" width="480" height="360" class="simcanvas"></canvas>
+        <canvas id="simCanvas" width="640" height="480" class="simcanvas"></canvas>
         <div class="stats">
           <div><span>Frames fed</span><strong id="simStatFrames">0</strong></div>
           <div><span>Decoded</span><strong id="simStatOk">0</strong></div>
@@ -302,13 +347,12 @@ The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor 
       <ul id="historyList" class="historylist"></ul>
     </div>
     <div class="card">
-      <h2>How it works</h2>
+      <h2>How GlazingData v2 works</h2>
       <ul class="plain">
-        <li><strong>Color matrix mode:</strong> each screen frame is a grid of 16 colors (4 bits per cell) plus a calibration strip the receiver uses to fingerprint the exact colors under your lighting, a binary header strip (grid size, error correction, frame length), and Reed–Solomon parity interleaved across the frame.</li>
-        <li><strong>Fountain coding:</strong> the payload is cut into blocks and broadcast as endless XOR combinations (LT codes). The receiver needs only enough distinct frames — drops, blur, and glare just mean “wait for the next frame.”</li>
-        <li><strong>Perspective sampling:</strong> the receiver maps the screen quad to a flat grid with a homography; corners auto-detect on the bright screen border and can be dragged by hand.</li>
-        <li><strong>Animated QR mode:</strong> the same fountain frames ride inside byte-mode QR codes for maximum compatibility.</li>
-        <li><strong>Privacy:</strong> the payload travels only as light between the two devices — there is no server and nothing is uploaded. (Note: it is not encrypted; anyone who can see the screen can read it.)</li>
+        <li><strong>Matrix v2:</strong> 4 corner 1:1:3:1:1 fiducial finders with sub-pixel tracking and automatic 0°/90°/180°/270° orientation detection; top/bottom differential Golay(24,12) soft-ML config headers; per-row B/W checkerboard pilots cancelling PWM banding, vignetting, and glare row-by-row; dual calibration strips normalizing color crosstalk; and erasure-assisted interleaved Reed–Solomon decoding.</li>
+        <li><strong>Turbo QR:</strong> RFC 9285 Base45 Alphanumeric QR codes (EC Level L, no redundant outer RS), 1/2/4 tiles (2×2 grid for 4 tiles), native hardware <code>BarcodeDetector</code> decoding on Android Chrome (all tiles simultaneously), and an off-main-thread multi-tile <code>jsQR</code> Web Worker fallback.</li>
+        <li><strong>OFG fountain coding:</strong> compact 15-byte v2 frame headers paired with incremental On-The-Fly Gaussian Elimination over GF(2) for 0–3% overhead from frame 0 or late mid-stream joins.</li>
+        <li><strong>Privacy:</strong> payloads travel solely as visible light between the two devices — no server, nothing uploaded, and no encryption (anyone seeing the screen can read it).</li>
       </ul>
     </div>
   </section>
@@ -318,13 +362,13 @@ The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor 
   <p>GlazingData · zero-build static HTML/JS · files never leave your devices.</p>
 </footer>
 
-<script src="vendor/qrcode.min.js"></script>
-<script src="vendor/jsQR.js"></script>
-<script src="src/gf256.js"></script>
-<script src="src/fountain.js"></script>
-<script src="src/protocol.js"></script>
-<script src="src/homography.js"></script>
-<script src="src/matrix.js"></script>
-<script src="src/app.js"></script>
+<script src="vendor/qrcode.min.js?v=2"></script>
+<script src="vendor/jsQR.js?v=2"></script>
+<script src="src/gf256.js?v=2"></script>
+<script src="src/fountain.js?v=2"></script>
+<script src="src/protocol.js?v=2"></script>
+<script src="src/homography.js?v=2"></script>
+<script src="src/matrix.js?v=2"></script>
+<script src="src/app.js?v=2"></script>
 </body>
 </html>

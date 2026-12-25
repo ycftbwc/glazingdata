@@ -20,7 +20,8 @@
     let h = 2166136261 >>> 0;
     const step = Math.max(1, Math.floor(bytes.length / 64));
     for (let i = 0; i < bytes.length; i += step) {
-      h ^= bytes[i]; h = Math.imul(h, 16777619) >>> 0;
+      h ^= bytes[i];
+      h = Math.imul(h, 16777619) >>> 0;
     }
     h ^= bytes.length;
     return h >>> 0;
@@ -38,6 +39,7 @@
       if (btn.dataset.tab === 'history') renderHistory();
     });
   });
+
   function segmented(id, onChange) {
     const el = $(id);
     el.querySelectorAll('button').forEach((btn) => {
@@ -48,18 +50,82 @@
     });
     return () => el.querySelector('button.active').dataset.value;
   }
+
+  function setSegmented(id, value) {
+    const el = $(id);
+    let target = null;
+    el.querySelectorAll('button').forEach((b) => {
+      const hit = b.dataset.value === value;
+      b.classList.toggle('active', hit);
+      if (hit) target = b;
+    });
+    if (target) target.click();
+  }
+
   const getSendMode = segmented('sendModeSeg', (v) => {
-    $('profileField').style.display = v === 'color' ? '' : 'none';
-    $('eccField').style.display = v === 'color' ? '' : 'none';
-    $('modField').style.display = v === 'color' ? '' : 'none';
-    $('qrSizeField').style.display = v === 'qr' ? '' : 'none';
+    $('matrixControls').style.display = v === 'color' ? '' : 'none';
+    $('qrControls').style.display = v === 'qr' ? '' : 'none';
+    updateEstRate();
   });
+
   const getRecvMode = segmented('recvModeSeg', (v) => {
-    $('lanesField').style.display = v === 'color' ? '' : 'none';
-    $('colorRecvControls').style.display = v === 'color' ? '' : 'none';
-    $('recvHint').textContent = v === 'color'
-      ? 'Point the camera at the sender screen, fill the frame with it, and drag the four corners onto the white screen border if auto-detect is off.'
-      : 'Point the camera at the animated QR codes. QR mode uses fixed error correction on both sides.';
+    recvState.detectedTransport = null;
+    recvState.autoMisses = 0;
+    recvState.lastFinderQuad = null;
+    recvState.qrBoxes = [];
+    if (v === 'color') setEngineBadge('Matrix v2 · Waiting', false);
+    else if (v === 'qr') setEngineBadge((recvState.barcodeDetector ? 'QR Hardware' : 'QR Worker') + ' · Waiting', false);
+    else setEngineBadge('Auto · Waiting', false);
+  });
+
+  // ---------------- quick presets ----------------
+  const QUICK_PRESETS = {
+    'reliable-qr': { mode: 'qr', qrTiles: '1', qrSize: '140', fps: '10' },
+    'fast-qr2': { mode: 'qr', qrTiles: '2', qrSize: '220', fps: '12' },
+    'matrix-4c': { mode: 'color', profile: '1', mod: '1', ecc: '1', fps: '12' },
+    'matrix-8c': { mode: 'color', profile: '2', mod: '2', ecc: '1', fps: '18' },
+    'matrix-max': { mode: 'color', profile: '3', mod: '2', ecc: '0', fps: '24' },
+  };
+  document.querySelectorAll('#quickPresets .chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const p = QUICK_PRESETS[chip.dataset.preset];
+      if (!p) return;
+      document.querySelectorAll('#quickPresets .chip').forEach((c) => c.classList.toggle('active', c === chip));
+      setSegmented('sendModeSeg', p.mode);
+      if (p.mode === 'color') {
+        $('gridProfile').value = p.profile;
+        $('sendModulation').value = p.mod;
+        $('sendEcc').value = p.ecc;
+      } else {
+        $('qrTiles').value = p.qrTiles;
+        $('qrSize').value = p.qrSize;
+      }
+      $('sendFps').value = p.fps;
+      updateEstRate();
+    });
+  });
+
+  function updateEstRate() {
+    const mode = getSendMode();
+    const fps = parseInt($('sendFps').value, 10) || 12;
+    if (mode === 'color') {
+      const profileIdx = parseInt($('gridProfile').value, 10);
+      const modMode = parseInt($('sendModulation').value, 10);
+      const eccIdx = parseInt($('sendEcc').value, 10);
+      const fp = M.frameParams(profileIdx, modMode, eccIdx);
+      $('sendEstRate').textContent = fmtRate(fp.blockSize * fps) + ' (' + fp.blockSize + ' B/frame)';
+    } else {
+      const tiles = parseInt($('qrTiles').value, 10) || 1;
+      const cap = parseInt($('qrSize').value, 10) || 220;
+      const block = P.framePayloadCapacity(cap, 0);
+      $('sendEstRate').textContent = fmtRate(block * tiles * fps) + ' (' + block + ' B × ' + tiles + ')';
+    }
+  }
+  ['gridProfile', 'sendModulation', 'sendEcc', 'qrTiles', 'qrSize', 'sendFps'].forEach((id) => {
+    $(id).addEventListener('change', () => {
+      document.querySelectorAll('#quickPresets .chip').forEach((c) => c.classList.remove('active'));
+      updateEstRate();
+    });
   });
 
   // ---------------- history ----------------
@@ -102,7 +168,8 @@
         if (t) { t.favorite = !t.favorite; saveHistory(all); renderHistory(); }
       });
       li.querySelector('.del').addEventListener('click', () => {
-        saveHistory(loadHistory().filter((x) => x.id !== e.id)); renderHistory();
+        saveHistory(loadHistory().filter((x) => x.id !== e.id));
+        renderHistory();
       });
       list.appendChild(li);
     }
@@ -110,8 +177,8 @@
   $('favOnly').addEventListener('change', renderHistory);
   $('clearHistoryBtn').addEventListener('click', () => { saveHistory([]); renderHistory(); });
 
-  // ---------------- presets (favorite send profiles) ----------------
-  const PRESET_KEY = 'glazingdata.presets.v1';
+  // ---------------- saved profiles ----------------
+  const PRESET_KEY = 'glazingdata.presets.v2';
   function loadPresets() {
     try { return JSON.parse(localStorage.getItem(PRESET_KEY) || '{}'); } catch (e) { return {}; }
   }
@@ -126,13 +193,17 @@
     }
   }
   $('savePresetBtn').addEventListener('click', () => {
-    const name = prompt('Name this favorite profile:');
+    const name = prompt('Name this saved profile:');
     if (!name) return;
     const presets = loadPresets();
     presets[name] = {
-      mode: getSendMode(), profile: $('gridProfile').value,
-      lanes: $('sendLanes').value, fps: $('sendFps').value, ecc: $('sendEcc').value,
+      mode: getSendMode(),
+      profile: $('gridProfile').value,
       modulation: $('sendModulation').value,
+      ecc: $('sendEcc').value,
+      qrTiles: $('qrTiles').value,
+      qrSize: $('qrSize').value,
+      fps: $('sendFps').value,
     };
     localStorage.setItem(PRESET_KEY, JSON.stringify(presets));
     renderPresets();
@@ -141,14 +212,14 @@
   $('presetSelect').addEventListener('change', () => {
     const p = loadPresets()[$('presetSelect').value];
     if (!p) return;
-    const seg = $('sendModeSeg');
-    seg.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.value === p.mode));
-    seg.querySelector('button.active').click();
-    $('gridProfile').value = p.profile;
-    $('sendLanes').value = p.lanes;
-    $('sendFps').value = p.fps;
-    $('sendEcc').value = p.ecc;
+    setSegmented('sendModeSeg', p.mode || 'color');
+    if (p.profile != null) $('gridProfile').value = p.profile;
     if (p.modulation != null) $('sendModulation').value = p.modulation;
+    if (p.ecc != null) $('sendEcc').value = p.ecc;
+    if (p.qrTiles != null) $('qrTiles').value = p.qrTiles;
+    if (p.qrSize != null) $('qrSize').value = p.qrSize;
+    if (p.fps != null) $('sendFps').value = p.fps;
+    updateEstRate();
   });
   $('deletePresetBtn').addEventListener('click', () => {
     const name = $('presetSelect').value;
@@ -176,8 +247,8 @@
       this.blob = null;
       this.firstAt = 0;
     }
-    feed(wire, nsym) {
-      const un = P.unpackFrame(wire, nsym);
+    feed(wire, nsym, byteConfidence) {
+      const un = P.unpackFrame(wire, nsym, byteConfidence);
       if (!un.ok) return { status: 'bad', reason: un.reason };
       if (!this.decoder || this.sessionId !== un.sessionId ||
           this.meta.K !== un.K || this.meta.totalLen !== un.totalLen ||
@@ -210,7 +281,7 @@
   }
 
   // ---------------- sender ----------------
-  let sendFiles = []; // {name,type,size,file}
+  let sendFiles = [];
   function renderSendList() {
     const ul = $('sendFileList');
     ul.innerHTML = '';
@@ -230,20 +301,18 @@
       (sendFiles.length ? sendFiles.length + ' file(s), ' + fmtBytes(total) : 'No files yet.') +
       (textLen ? '  ·  text message ' + fmtBytes(textLen) : '');
   }
-  // Images are auto-transcoded to the smallest usable AVIF (max 1280px
-  // long edge, quality 0.45) so photos/screenshots cross the optical link
-  // in a fraction of their original size. Falls back to WebP, then JPEG,
-  // and keeps the original file if nothing comes out smaller.
+
   function replaceExt(name, ext) {
     const slash = name.lastIndexOf('/');
     const dot = name.lastIndexOf('.');
     return (dot > slash ? name.slice(0, dot) : name) + '.' + ext;
   }
+
   async function transcodeImage(entry) {
     const f = entry.file;
     if (!f || !/^image\//.test(f.type || '')) return null;
-    if (f.type === 'image/gif' || f.type === 'image/svg+xml') return null; // keep animation/vector originals
-    if (f.type === 'image/avif' && f.size < 300 * 1024) return null; // already small AVIF
+    if (f.type === 'image/gif' || f.type === 'image/svg+xml') return null;
+    if (f.type === 'image/avif' && f.size < 300 * 1024) return null;
     let bmp = null;
     try { bmp = await createImageBitmap(f); } catch (e) { return null; }
     try {
@@ -265,7 +334,6 @@
       for (const [type, q, ext] of attempts) {
         let blob = null;
         try { blob = await new Promise((res) => canvas.toBlob(res, type, q)); } catch (e) { /* next */ }
-        // toBlob silently falls back to PNG for unsupported types; reject those.
         if (!blob || blob.type !== type) continue;
         if (blob.size < f.size || scale < 1) {
           const data = new Uint8Array(await blob.arrayBuffer());
@@ -277,11 +345,13 @@
       if (bmp && bmp.close) bmp.close();
     }
   }
+
   function addFileObjects(fileList) {
+    const doAvif = $('autoAvif').checked;
     for (const f of fileList) {
       const entry = { name: f.webkitRelativePath || f.name, type: f.type || 'application/octet-stream', size: f.size, file: f };
       sendFiles.push(entry);
-      if (/^image\//.test(f.type || '') && f.type !== 'image/gif' && f.type !== 'image/svg+xml') {
+      if (doAvif && /^image\//.test(f.type || '') && f.type !== 'image/gif' && f.type !== 'image/svg+xml') {
         entry.pending = true;
         transcodeImage(entry).then((res) => {
           entry.pending = false;
@@ -298,6 +368,7 @@
     }
     renderSendList();
   }
+
   $('textMessage').addEventListener('input', renderSendList);
   const dz = $('dropzone');
   dz.addEventListener('click', () => $('fileInput').click());
@@ -310,25 +381,20 @@
   dz.addEventListener('drop', (e) => { if (e.dataTransfer.files.length) addFileObjects(e.dataTransfer.files); });
   $('demoTextBtn').addEventListener('click', () => {
     $('textMessage').value =
-      'Hello from GlazingData! This message crossed the room as light.\n' +
-      'Fountain codes mean dropped frames do not matter — keep watching until the receiver says complete.';
+      'Hello from GlazingData v2! This message crossed the room as light.\n' +
+      '4-corner fiducial finders, Golay headers, per-row B/W pilots, and OFG fountain coding keep it fast and rock-solid.';
     renderSendList();
     $('textMessage').focus();
   });
 
   const sendState = {
-    running: false, paused: false, timer: null, statsTimer: null,
-    session: null, encoder: null, profile: null, nsym: 24, lanes: 1,
-    mode: 'color', fps: 15, loop: true, seqBase: 0, ticks: 0,
+    running: false, paused: false, statsTimer: null,
+    session: null, encoder: null, profile: null, profileIdx: 1, modMode: 1, eccIdx: 1, nsym: 28, lanes: 1,
+    mode: 'color', fps: 12, loop: true, seqBase: 0, ticks: 0,
     wireBytesTotal: 0, startedAt: 0, wakeLock: null, targetSeq: Infinity,
-    rafId: null, nextAt: 0,
+    rafId: null, nextAt: 0, qrCache: null,
   };
 
-  // Vsync-locked sender clock: frames are drawn inside requestAnimationFrame
-  // so each displayed frame is presented cleanly for whole refresh cycles.
-  // A free-running setInterval often flips mid-refresh, and rolling-shutter
-  // cameras then capture half-old/half-new frames (a major real-world
-  // failure mode that the simulator — which samples whole frames — hides).
   function startSenderClock() {
     stopSenderClock();
     sendState.nextAt = performance.now() + 50;
@@ -349,10 +415,7 @@
   }
 
   async function buildSession(fileEntries, opts) {
-    const filesData = [];
-    for (const f of fileEntries) {
-      filesData.push({ name: f.name, type: f.type, data: f.data });
-    }
+    const filesData = fileEntries.map((f) => ({ name: f.name, type: f.type, data: f.data }));
     const prepared = await P.prepareBlob(filesData, {
       compress: opts.compress,
       kind: opts.kind,
@@ -369,24 +432,30 @@
     return { prepared, session, encoder: new G.Fountain.FountainEncoder(prepared.blob, blockSize, session.sessionId) };
   }
 
-  // Stage aspect for square cells (color) or square QR tiles: lanes side
-  // by side, each lane at its square-cell aspect. A fixed 3:2 stage
-  // stretched cells ~1.4x vertically, wasting camera resolution.
+  function qrGridDims(tiles) {
+    if (tiles === 4) return { cols: 2, rows: 2 };
+    if (tiles === 2) return { cols: 2, rows: 1 };
+    return { cols: 1, rows: 1 };
+  }
+
   function applyStageAspect() {
     const stage = $('sendStage');
     let aspect;
     if (sendState.session && sendState.running) {
-      aspect = sendState.mode === 'color'
-        ? M.laneAspect(sendState.profile) * sendState.lanes
-        : sendState.lanes;
+      if (sendState.mode === 'color') {
+        aspect = M.frameAspect(sendState.profile);
+      } else {
+        const gd = qrGridDims(sendState.lanes);
+        aspect = gd.cols / gd.rows;
+      }
     } else if (getSendMode() === 'color') {
-      aspect = M.laneAspect(M.PROFILES[$('gridProfile').value]) * parseInt($('sendLanes').value, 10);
+      const p = M.PROFILE_LIST[parseInt($('gridProfile').value, 10)] || M.PROFILE_LIST[1];
+      aspect = M.frameAspect(p);
     } else {
-      aspect = parseInt($('sendLanes').value, 10);
+      const gd = qrGridDims(parseInt($('qrTiles').value, 10) || 1);
+      aspect = gd.cols / gd.rows;
     }
     stage.style.aspectRatio = aspect.toFixed(4);
-    // Respect the aspect: width capped by height budget, otherwise a
-    // max-height-capped box would squeeze lanes vertically.
     stage.style.width = 'min(100%, calc(74vh * ' + aspect.toFixed(4) + '))';
   }
 
@@ -403,30 +472,21 @@
     const canvas = $('sendCanvas');
     const ctx = canvas.getContext('2d');
     const W = canvas.width, H = canvas.height;
-    ctx.fillStyle = '#000';
+    ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, W, H);
-    // Fit lanes at square-cell aspect inside the canvas (letterbox in
-    // fullscreen, where the screen aspect rarely matches the lane aspect).
-    const totalAspect = M.laneAspect(sendState.profile) * sendState.lanes;
+    const aspect = M.frameAspect(sendState.profile);
     let drawW = W, drawH = H;
-    if (W / H > totalAspect) drawW = H * totalAspect;
-    else drawH = W / totalAspect;
+    if (W / H > aspect) drawW = H * aspect;
+    else drawH = W / aspect;
     const ox0 = (W - drawW) / 2, oy0 = (H - drawH) / 2;
-    const laneW = drawW / sendState.lanes;
-    let tickWire = 0;
-    for (let lane = 0; lane < sendState.lanes; lane++) {
-      const seq = sendState.seqBase + lane;
-      const fr = sendState.encoder.encodeFrame(seq);
-      const wire = P.packFrame(sendState.session, seq, fr.payload, sendState.nsym);
-      tickWire += wire.length;
-      const strip = P.stripEncode({
-        gridW: sendState.profile.gridW, gridH: sendState.profile.gridH,
-        nsym: sendState.nsym, frameLen: wire.length, mode: sendState.modMode || 0,
-      });
-      M.renderLaneCtx(ctx, ox0 + lane * laneW, oy0, laneW, drawH, wire, sendState.profile, strip, sendState.modMode || 0);
-    }
-    sendState.wireBytesTotal += tickWire;
-    sendState.seqBase += sendState.lanes;
+
+    const seq = sendState.seqBase;
+    const fr = sendState.encoder.encodeFrame(seq);
+    const wire = P.packFrame(sendState.session, seq, fr.payload, sendState.nsym);
+    M.renderFrameCtx(ctx, ox0, oy0, drawW, drawH, wire, sendState.profileIdx, sendState.modMode, sendState.eccIdx);
+
+    sendState.wireBytesTotal += wire.length;
+    sendState.seqBase += 1;
     sendState.ticks++;
   }
 
@@ -436,33 +496,32 @@
     const W = canvas.width, H = canvas.height;
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, W, H);
-    const tile = Math.min(W / sendState.lanes, H);
+
+    const gd = qrGridDims(sendState.lanes);
+    const slotW = W / gd.cols;
+    const slotH = H / gd.rows;
+    const tile = Math.min(slotW, slotH);
+    const qrSpan = tile * 0.84;
+
+    if (!sendState.qrCache) sendState.qrCache = document.createElement('canvas');
+    const qc = sendState.qrCache;
     let tickWire = 0;
+
     for (let lane = 0; lane < sendState.lanes; lane++) {
       const seq = sendState.seqBase + lane;
       const fr = sendState.encoder.encodeFrame(seq);
-      const wire = P.packFrame(sendState.session, seq, fr.payload, sendState.nsym);
+      const wire = P.packFrame(sendState.session, seq, fr.payload, 0);
       tickWire += wire.length;
-      let bin = '';
-      for (let i = 0; i < wire.length; i += 4096) {
-        bin += String.fromCharCode.apply(null, wire.subarray(i, i + 4096));
-      }
-      const qr = qrcode(0, 'M');
-      qr.addData(bin, 'Byte');
+      const qrStr = P.qrEncodeFrame(wire);
+      const qr = qrcode(0, 'L');
+      qr.addData(qrStr, 'Alphanumeric');
       qr.make();
       const count = qr.getModuleCount();
-      // Quiet zone: shrink the code to 84% of its tile so a white margin
-      // (the canvas is filled white) surrounds it — decoders need it.
-      const qrSpan = tile * 0.84;
-      const slotW = W / sendState.lanes;
-      const ox = lane * slotW + (slotW - qrSpan) / 2;
-      const oy = (H - qrSpan) / 2;
-      // Render modules into a tiny offscreen canvas, then scale up with
-      // smoothing off: one drawImage per tile instead of ~10k fillRects
-      // (the old path could not keep up at high fps/lanes).
-      if (!sendState.qrCache) sendState.qrCache = document.createElement('canvas');
-      const qc = sendState.qrCache;
-      if (qc.width !== count || qc.height !== count) { qc.width = count; qc.height = count; }
+
+      if (qc.width !== count || qc.height !== count) {
+        qc.width = count;
+        qc.height = count;
+      }
       const qctx = qc.getContext('2d');
       const im = qctx.createImageData(count, count);
       for (let r = 0; r < count; r++) {
@@ -473,10 +532,16 @@
         }
       }
       qctx.putImageData(im, 0, 0);
+
+      const gx = lane % gd.cols;
+      const gy = Math.floor(lane / gd.cols);
+      const ox = gx * slotW + (slotW - qrSpan) / 2;
+      const oy = gy * slotH + (slotH - qrSpan) / 2;
       ctx.imageSmoothingEnabled = false;
       ctx.drawImage(qc, ox, oy, qrSpan, qrSpan);
       ctx.imageSmoothingEnabled = true;
     }
+
     sendState.wireBytesTotal += tickWire;
     sendState.seqBase += sendState.lanes;
     sendState.ticks++;
@@ -485,7 +550,7 @@
   function sendTick() {
     if (!sendState.running || sendState.paused) return;
     if (!sendState.loop && sendState.seqBase >= sendState.targetSeq) {
-      pauseSender(true);
+      pauseSender();
       $('sendStageTitle').textContent = 'Stream finished (loop off) — resume if the receiver needs more';
       return;
     }
@@ -498,11 +563,11 @@
     $('statFrames').textContent = String(sendState.ticks * sendState.lanes);
     $('statRate').textContent = fmtRate(sendState.wireBytesTotal / elapsed);
     const K = sendState.session ? sendState.session.K : 1;
-    $('statSeq').textContent = sendState.seqBase + ' / ~' + Math.round(K * 1.3);
-    $('sendProgressBar').style.width = Math.min(100, (sendState.seqBase / (K * 1.3)) * 100) + '%';
+    $('statSeq').textContent = sendState.seqBase + ' / ~' + Math.round(K * 1.15);
+    $('sendProgressBar').style.width = Math.min(100, (sendState.seqBase / (K * 1.15)) * 100) + '%';
   }
 
-  function pauseSender(finished) {
+  function pauseSender() {
     sendState.paused = true;
     $('pauseSendBtn').textContent = 'Resume';
     stopSenderClock();
@@ -511,28 +576,30 @@
     if (!sendState.session) return;
     sendState.paused = false;
     $('pauseSendBtn').textContent = 'Pause';
-    if (sendState.wakeLock === null) requestWakeLock();
+    if (sendState.wakeLock === null) requestWakeLock(sendState);
     startSenderClock();
     sendTick();
   }
-  async function requestWakeLock() {
+
+  async function requestWakeLock(holder) {
     try {
       if ('wakeLock' in navigator) {
-        sendState.wakeLock = await navigator.wakeLock.request('screen');
+        holder.wakeLock = await navigator.wakeLock.request('screen');
       }
-    } catch (e) { /* unsupported / denied */ }
+    } catch (e) { /* unsupported or denied */ }
   }
-  function releaseWakeLock() {
-    try { if (sendState.wakeLock && sendState.wakeLock.release) sendState.wakeLock.release(); } catch (e) {}
-    sendState.wakeLock = null;
+  function releaseWakeLock(holder) {
+    try { if (holder.wakeLock && holder.wakeLock.release) holder.wakeLock.release(); } catch (e) {}
+    holder.wakeLock = null;
   }
+
   function stopSender() {
     sendState.running = false;
     sendState.paused = false;
     stopSenderClock();
     if (sendState.statsTimer) clearInterval(sendState.statsTimer);
-    sendState.timer = null; sendState.statsTimer = null;
-    releaseWakeLock();
+    sendState.statsTimer = null;
+    releaseWakeLock(sendState);
     $('sendStageWrap').hidden = true;
     $('startSendBtn').disabled = false;
   }
@@ -541,30 +608,41 @@
     const text = $('textMessage').value;
     const entries = [];
     for (const f of sendFiles) {
-      // Transcoded images carry their converted bytes in f.data.
       const data = f.data ? f.data : new Uint8Array(await f.file.arrayBuffer());
       entries.push({ name: f.name, type: f.type, size: data.length, data });
     }
     let kind = 'files';
     if (text.trim()) {
-      entries.push({ name: 'message.txt', type: 'text/plain', size: te.encode(text).length, data: te.encode(text) });
+      const tb = te.encode(text);
+      entries.push({ name: 'message.txt', type: 'text/plain', size: tb.length, data: tb });
       if (sendFiles.length === 0) kind = 'text';
     }
     if (!entries.length) { alert('Choose at least one file or type a text message.'); return; }
 
     const mode = getSendMode();
-    const lanes = parseInt($('sendLanes').value, 10);
-    const fps = parseInt($('sendFps').value, 10);
-    const profile = M.PROFILES[$('gridProfile').value];
-    const nsym = mode === 'qr' ? 24 : parseInt($('sendEcc').value, 10);
-    const modMode = mode === 'color' ? parseInt($('sendModulation').value, 10) : 0;
-    const cap = mode === 'qr' ? parseInt($('qrSize').value, 10) : M.capacityForMode(profile, modMode);
-    const blockSize = P.framePayloadCapacity(cap, nsym);
-    if (blockSize <= 0) { alert('Frame too small for this error correction level.'); return; }
-    if (mode === 'qr' && typeof qrcode === 'undefined') {
-      alert('QR encoder library failed to load. Check your connection or use Color matrix mode.');
-      return;
+    const fps = parseInt($('sendFps').value, 10) || 12;
+    let profileIdx = 1, modMode = 1, eccIdx = 1, nsym = 0, lanes = 1, profile = M.PROFILE_LIST[1], blockSize = 0;
+
+    if (mode === 'color') {
+      profileIdx = parseInt($('gridProfile').value, 10);
+      modMode = parseInt($('sendModulation').value, 10);
+      eccIdx = parseInt($('sendEcc').value, 10);
+      const fp = M.frameParams(profileIdx, modMode, eccIdx);
+      profile = fp.profile;
+      nsym = fp.nsym;
+      blockSize = fp.blockSize;
+      lanes = 1;
+    } else {
+      lanes = parseInt($('qrTiles').value, 10) || 1;
+      const cap = parseInt($('qrSize').value, 10) || 220;
+      nsym = 0;
+      blockSize = P.framePayloadCapacity(cap, 0);
+      if (typeof qrcode === 'undefined') {
+        alert('QR encoder library failed to load. Check your connection or use Matrix v2.');
+        return;
+      }
     }
+    if (blockSize <= 0) { alert('Frame too small for this error correction level.'); return; }
 
     $('startSendBtn').disabled = true;
     $('startSendBtn').textContent = 'Preparing…';
@@ -584,25 +662,27 @@
 
     Object.assign(sendState, {
       running: true, paused: false, session: built.session, encoder: built.encoder,
-      profile, nsym, lanes, mode, fps, modMode,
+      profile, profileIdx, modMode, eccIdx, nsym, lanes, mode, fps,
       loop: $('sendLoop').checked,
       seqBase: 0, ticks: 0, wireBytesTotal: 0, startedAt: Date.now(),
-      targetSeq: built.session.K + Math.ceil(built.session.K * 0.4) + 20,
+      targetSeq: built.session.K + Math.ceil(built.session.K * 0.25) + 15,
     });
     $('sendStageWrap').hidden = false;
     $('sendStageWrap').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const modeLabel = mode === 'color'
+      ? ('Matrix v2 · ' + M.MODES[modMode].name + ' ' + profile.id)
+      : ('Turbo QR · ' + lanes + ' tile' + (lanes > 1 ? 's' : ''));
     $('sendStageTitle').textContent =
-      (mode === 'color' ? 'Color matrix' : 'Animated QR') + ' · ' +
-      entries.map((e) => e.name.split('/').pop()).slice(0, 3).join(', ') +
+      modeLabel + ' · ' + entries.map((e) => e.name.split('/').pop()).slice(0, 3).join(', ') +
       (entries.length > 3 ? ' +' + (entries.length - 3) + ' more' : '');
     $('sendSessionLine').textContent =
-      'Session ' + built.session.sessionId.toString(16).padStart(8, '0') +
+      'Session ' + built.session.sessionId.toString(16).padStart(4, '0') +
       ' · ' + fmtBytes(entries.reduce((a, e) => a + e.size, 0)) +
-      ' · ' + built.session.K + ' blocks · ' + lanes + ' lane(s) · ' + fps + ' fps' +
-      (built.session.flags & P.FLAG_COMPRESSED ? ' · compressed' : '');
+      ' · ' + built.session.K + ' blocks · ' + blockSize + ' B/frame · ' + fps + ' fps' +
+      (built.session.flags & P.FLAG_COMPRESSED ? ' · gzip' : '');
     applyStageAspect();
     sizeSendCanvas();
-    requestWakeLock();
+    requestWakeLock(sendState);
     startSenderClock();
     sendTick();
     if (sendState.statsTimer) clearInterval(sendState.statsTimer);
@@ -611,11 +691,12 @@
     addHistory({
       direction: 'sent', kind, name: entries[0].name,
       size: entries.reduce((a, e) => a + e.size, 0),
-      note: mode + ' · ' + lanes + ' lane(s)',
+      note: modeLabel,
     });
   });
+
   $('pauseSendBtn').addEventListener('click', () => {
-    if (sendState.paused) resumeSender(); else pauseSender(false);
+    if (sendState.paused) resumeSender(); else pauseSender();
   });
   $('stopSendBtn').addEventListener('click', stopSender);
   $('fullscreenBtn').addEventListener('click', () => {
@@ -626,61 +707,103 @@
   document.addEventListener('fullscreenchange', () => { if (sendState.session) sizeSendCanvas(); });
   window.addEventListener('resize', () => { if (sendState.session && sendState.running) sizeSendCanvas(); });
 
-  // ---------------- camera receiver ----------------
+  // ---------------- camera receiver (hands-free auto-tracking) ----------------
   const recvState = {
-    core: null, stream: null, timer: null, tick: 0,
-    corners: [[0.08, 0.08], [0.92, 0.08], [0.92, 0.92], [0.08, 0.92]],
-    userDragged: false, dragging: -1, lastHashByLane: {},
-    pendingBlob: null, pendingMeta: null, received: null,
+    core: null, stream: null, track: null, running: false, busy: false,
+    useVfc: false, vfcId: null, rafId: null, wakeLock: null,
     processCanvas: document.createElement('canvas'),
-    startedAt: 0, rateSamples: [],
-    stripFails: 0, lastRefineAt: 0, wantRefine: false, refinedForFailKey: '',
-    knownParams: null, smoothRefs: null, smoothSession: null,
-    headerOk: 0, bypassFails: 0, qrCanvas: null, qrPrev: null,
-    rotate: 0, prevFrame: null,
-    locked: false, detHistory: [],
+    barcodeDetector: null, qrWorker: null, qrWorkerBusy: false, qrWorkerSeq: 0,
+    lastFinderQuad: null, lastFinderOk: false, lastRot: 0,
+    smoothCalRefs: null, smoothMode: -1, smoothSession: null,
+    detectedTransport: null, autoMisses: 0,
+    recentMatrixHash: 0, recentQrHashes: [],
+    qrBoxes: [],
+    fpsCount: 0, fpsWindowAt: 0, camFps: 0,
+    framesAttempted: 0, framesDecoded: 0,
+    pendingBlob: null, pendingMeta: null, received: null,
   };
   recvState.core = new ReceiverCore(onReceiveComplete);
 
   function setRecvStatus(msg) { $('recvStatus').textContent = msg; }
+  function setEngineBadge(text, locked) {
+    const el = $('recvEngineBadge');
+    el.textContent = text;
+    el.classList.toggle('locked', !!locked);
+  }
+
+  function rememberQrHash(h) {
+    if (recvState.recentQrHashes.includes(h)) return false;
+    recvState.recentQrHashes.push(h);
+    if (recvState.recentQrHashes.length > 16) recvState.recentQrHashes.shift();
+    return true;
+  }
+
+  async function initQrEngine() {
+    if (typeof BarcodeDetector !== 'undefined') {
+      try {
+        const fmts = await BarcodeDetector.getSupportedFormats();
+        if (fmts && fmts.includes('qr_code')) {
+          recvState.barcodeDetector = new BarcodeDetector({ formats: ['qr_code'] });
+          return;
+        }
+      } catch (e) { /* fall back to worker */ }
+    }
+    if (!recvState.qrWorker && typeof Worker !== 'undefined') {
+      try {
+        const w = new Worker('src/qr-worker.js?v=2');
+        w.onmessage = (ev) => {
+          recvState.qrWorkerBusy = false;
+          handleQrTexts(ev.data && ev.data.texts ? ev.data.texts : [], 'QR Worker');
+        };
+        w.onerror = () => {
+          recvState.qrWorkerBusy = false;
+          try { w.terminate(); } catch (e) {}
+          recvState.qrWorker = null;
+        };
+        recvState.qrWorker = w;
+      } catch (e) {
+        recvState.qrWorker = null;
+      }
+    }
+  }
+
+  function drawBlockMap() {
+    const canvas = $('blockMapCanvas');
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width, H = canvas.height;
+    ctx.fillStyle = '#0d1117';
+    ctx.fillRect(0, 0, W, H);
+    const dec = recvState.core.decoder;
+    if (!dec) return;
+    const map = dec.getBlockStatusBitmap();
+    const K = map.length;
+    if (!K) return;
+    const aspect = W / H;
+    const cols = Math.max(1, Math.min(K, Math.ceil(Math.sqrt(K * aspect))));
+    const rows = Math.max(1, Math.ceil(K / cols));
+    const cw = W / cols, ch = H / rows;
+    for (let i = 0; i < K; i++) {
+      const st = map[i];
+      if (st === 2) ctx.fillStyle = '#3fb950';
+      else if (st === 1) ctx.fillStyle = '#58a6ff';
+      else ctx.fillStyle = '#21262d';
+      ctx.fillRect((i % cols) * cw + 0.5, Math.floor(i / cols) * ch + 0.5, Math.max(1, cw - 1), Math.max(1, ch - 1));
+    }
+  }
+
   function updateRecvStats() {
     const core = recvState.core;
     $('rStatAccepted').textContent = String(core.accepted);
     $('rStatRs').textContent = String(core.rsFixed);
-    if (core.decoder) {
-      $('rStatSolved').textContent = core.decoder.solvedCount + ' / ' + core.decoder.K;
-    } else {
-      $('rStatSolved').textContent = '—';
-    }
+    $('rStatSolved').textContent = core.decoder ? (core.decoder.solvedCount + ' / ' + core.decoder.K) : '—';
     $('recvProgressBar').style.width = (core.progress() * 100).toFixed(1) + '%';
-    // Rate from wire bytes over elapsed since first frame.
     if (core.firstAt && core.wireBytes > 0) {
       const sec = Math.max(1, (Date.now() - core.firstAt) / 1000);
       $('rStatRate').textContent = fmtRate(core.wireBytes / sec);
     }
+    drawBlockMap();
   }
 
-  // Corners are stored in *processing* (possibly rotated) frame fractions;
-  // the overlay shows them in unrotated display fractions. These convert
-  // between the two for the current rotation (clockwise degrees).
-  function procToDisplay(p) {
-    switch (recvState.rotate) {
-      case 90: return [p[1], 1 - p[0]];
-      case 180: return [1 - p[0], 1 - p[1]];
-      case 270: return [1 - p[1], p[0]];
-      default: return p;
-    }
-  }
-  function displayToProc(p) {
-    switch (recvState.rotate) {
-      case 90: return [1 - p[1], p[0]];
-      case 180: return [1 - p[0], 1 - p[1]];
-      case 270: return [p[1], 1 - p[0]];
-      default: return p;
-    }
-  }
-  // Size the camera box to the actual video aspect (landscape phones get a
-  // wide box, portrait a tall one), capped by viewport height.
   function layoutCamwrap() {
     const v = $('camVideo');
     if (!v.videoWidth) return;
@@ -705,69 +828,122 @@
       w: cw, h: ch,
     };
   }
+
   function drawOverlay() {
     const overlay = $('camOverlay');
     const wrap = overlay.parentElement.getBoundingClientRect();
-    if (overlay.width !== Math.round(wrap.width)) overlay.width = Math.round(wrap.width);
-    if (overlay.height !== Math.round(wrap.height)) overlay.height = Math.round(wrap.height);
+    const ow = Math.max(1, Math.round(wrap.width));
+    const oh = Math.max(1, Math.round(wrap.height));
+    if (overlay.width !== ow) overlay.width = ow;
+    if (overlay.height !== oh) overlay.height = oh;
     const ctx = overlay.getContext('2d');
-    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    ctx.clearRect(0, 0, ow, oh);
     const cr = contentRect();
     const wr = overlay.getBoundingClientRect();
     const ox = cr.x - wr.left, oy = cr.y - wr.top;
-    const pts = recvState.corners.map((c) => {
-      const d = procToDisplay(c);
-      return [ox + d[0] * cr.w, oy + d[1] * cr.h];
-    });
-    ctx.strokeStyle = '#3fb950';
-    ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    pts.forEach((p, i) => { if (i === 0) ctx.moveTo(p[0], p[1]); else ctx.lineTo(p[0], p[1]); });
-    ctx.closePath();
-    ctx.stroke();
-    pts.forEach((p, i) => {
-      ctx.fillStyle = i === recvState.dragging ? '#d29922' : '#3fb950';
-      ctx.beginPath(); ctx.arc(p[0], p[1], 11, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = '#000';
-      ctx.font = 'bold 12px system-ui';
-      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      ctx.fillText(String(i + 1), p[0], p[1]);
-    });
+
+    // Matrix 4-corner finder overlay.
+    if (recvState.lastFinderQuad && recvState.lastFinderQuad.length === 4) {
+      const pw = recvState.processCanvas.width || 1;
+      const ph = recvState.processCanvas.height || 1;
+      const pts = recvState.lastFinderQuad.map((p) => [ox + (p[0] / pw) * cr.w, oy + (p[1] / ph) * cr.h]);
+      const col = recvState.lastFinderOk ? '#3fb950' : '#58a6ff';
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      pts.forEach((p, i) => { if (i === 0) ctx.moveTo(p[0], p[1]); else ctx.lineTo(p[0], p[1]); });
+      ctx.closePath();
+      ctx.stroke();
+      pts.forEach((p) => {
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.arc(p[0], p[1], 6, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    // Detected QR bounding boxes (from BarcodeDetector cornerPoints).
+    if (recvState.qrBoxes && recvState.qrBoxes.length) {
+      ctx.strokeStyle = '#3fb950';
+      ctx.lineWidth = 3;
+      for (const box of recvState.qrBoxes) {
+        if (!box.pts || box.pts.length < 4) continue;
+        ctx.beginPath();
+        box.pts.forEach((p, i) => {
+          const sx = ox + (p.x / box.srcW) * cr.w;
+          const sy = oy + (p.y / box.srcH) * cr.h;
+          if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+        });
+        ctx.closePath();
+        ctx.stroke();
+      }
+    }
   }
 
-  function overlayPointer(e) {
-    const cr = contentRect();
-    const disp = [
-      Math.max(0, Math.min(1, (e.clientX - cr.x) / cr.w)),
-      Math.max(0, Math.min(1, (e.clientY - cr.y) / cr.h)),
-    ];
-    return displayToProc(disp);
+  function setupHwControls(track) {
+    recvState.track = track;
+    const panel = $('camHwControls');
+    const zoomWrap = $('zoomWrap');
+    const expWrap = $('exposureWrap');
+    zoomWrap.hidden = true;
+    expWrap.hidden = true;
+    panel.hidden = true;
+    if (!track || !track.getCapabilities) return;
+    let caps = {};
+    try { caps = track.getCapabilities() || {}; } catch (e) { return; }
+
+    if (caps.focusMode && Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+      track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+    }
+
+    let any = false;
+    if (caps.zoom && caps.zoom.max > caps.zoom.min) {
+      const zr = $('zoomRange');
+      zr.min = String(caps.zoom.min);
+      zr.max = String(Math.min(4, caps.zoom.max));
+      zr.step = String(caps.zoom.step || 0.1);
+      const cur = (track.getSettings && track.getSettings().zoom) || caps.zoom.min;
+      zr.value = String(cur);
+      $('zoomOut').textContent = Number(cur).toFixed(1) + '×';
+      zoomWrap.hidden = false;
+      any = true;
+    }
+    if (caps.exposureCompensation && caps.exposureCompensation.max > caps.exposureCompensation.min) {
+      const er = $('exposureRange');
+      er.min = String(caps.exposureCompensation.min);
+      er.max = String(caps.exposureCompensation.max);
+      er.step = String(caps.exposureCompensation.step || 0.25);
+      const cur = (track.getSettings && track.getSettings().exposureCompensation) || 0;
+      er.value = String(cur);
+      $('exposureOut').textContent = Number(cur).toFixed(1) + ' EV';
+      expWrap.hidden = false;
+      any = true;
+    }
+    panel.hidden = !any;
   }
-  const overlayEl = $('camOverlay');
-  overlayEl.addEventListener('pointerdown', (e) => {
-    const p = overlayPointer(e);
-    let best = -1, bd = 1e9;
-    recvState.corners.forEach((c, i) => {
-      const d = (c[0] - p[0]) ** 2 + (c[1] - p[1]) ** 2;
-      if (d < bd) { bd = d; best = i; }
-    });
-    if (bd < 0.02) {
-      recvState.dragging = best;
-      recvState.userDragged = true;
-      overlayEl.setPointerCapture(e.pointerId);
+
+  $('zoomRange').addEventListener('input', (e) => {
+    const val = parseFloat(e.target.value);
+    $('zoomOut').textContent = val.toFixed(1) + '×';
+    if (recvState.track) {
+      recvState.track.applyConstraints({ advanced: [{ zoom: val }] }).catch(() => {});
     }
   });
-  overlayEl.addEventListener('pointermove', (e) => {
-    if (recvState.dragging < 0) return;
-    recvState.corners[recvState.dragging] = overlayPointer(e);
-    drawOverlay();
+  $('exposureRange').addEventListener('input', (e) => {
+    const val = parseFloat(e.target.value);
+    $('exposureOut').textContent = val.toFixed(1) + ' EV';
+    if (recvState.track) {
+      recvState.track.applyConstraints({ advanced: [{ exposureCompensation: val }] }).catch(() => {});
+    }
   });
-  const endDrag = () => { recvState.dragging = -1; drawOverlay(); };
-  overlayEl.addEventListener('pointerup', endDrag);
-  overlayEl.addEventListener('pointercancel', endDrag);
-
-  $('confThreshold').addEventListener('input', (e) => {
-    $('confOut').textContent = e.target.value + '%';
+  $('antiGlareBtn').addEventListener('click', () => {
+    const er = $('exposureRange');
+    const target = Math.max(parseFloat(er.min), Math.min(parseFloat(er.max), -1.0));
+    er.value = String(target);
+    $('exposureOut').textContent = target.toFixed(1) + ' EV';
+    if (recvState.track) {
+      recvState.track.applyConstraints({ advanced: [{ exposureCompensation: target }] }).catch(() => {});
+    }
   });
 
   async function listCameras() {
@@ -785,7 +961,25 @@
       });
       if (!cams.length) sel.innerHTML = '<option value="">(default camera)</option>';
       if (cur) sel.value = cur;
-    } catch (e) { /* enumerate may need permission first */ }
+    } catch (e) { /* permission needed first */ }
+  }
+
+  function scheduleNextVideoFrame() {
+    if (!recvState.running) return;
+    const video = $('camVideo');
+    if (video && typeof video.requestVideoFrameCallback === 'function') {
+      recvState.useVfc = true;
+      recvState.vfcId = video.requestVideoFrameCallback(() => {
+        recvState.vfcId = null;
+        onVideoFrame();
+      });
+    } else {
+      recvState.useVfc = false;
+      recvState.rafId = requestAnimationFrame(() => {
+        recvState.rafId = null;
+        onVideoFrame();
+      });
+    }
   }
 
   async function startCamera() {
@@ -793,6 +987,7 @@
       setRecvStatus('Camera API not available in this browser/context. Use HTTPS or localhost.');
       return;
     }
+    await initQrEngine();
     const deviceId = $('cameraSelect').value;
     const constraints = {
       audio: false,
@@ -809,48 +1004,72 @@
       await video.play();
       layoutCamwrap();
       await listCameras();
+      setupHwControls(stream.getVideoTracks()[0]);
+      await requestWakeLock(recvState);
+      recvState.running = true;
+      recvState.busy = false;
+      recvState.fpsCount = 0;
+      recvState.fpsWindowAt = performance.now();
+      recvState.detectedTransport = null;
+      recvState.autoMisses = 0;
       $('startCamBtn').disabled = true;
       $('stopCamBtn').disabled = false;
-      recvState.startedAt = Date.now();
-      setRecvStatus('Camera running — point it at the sender screen.');
-      if (recvState.timer) clearInterval(recvState.timer);
-      recvState.timer = setInterval(processCameraFrame, 60);
-      drawOverlay();
+      setRecvStatus('Camera running — point at the sender screen.');
+      scheduleNextVideoFrame();
     } catch (err) {
       setRecvStatus('Camera error: ' + err.message);
     }
   }
+
   function stopCameraTracks() {
     if (recvState.stream) {
       recvState.stream.getTracks().forEach((t) => t.stop());
       recvState.stream = null;
     }
+    recvState.track = null;
   }
+
   function stopCamera() {
-    if (recvState.timer) clearInterval(recvState.timer);
-    recvState.timer = null;
+    recvState.running = false;
+    const video = $('camVideo');
+    if (recvState.vfcId != null && video.cancelVideoFrameCallback) {
+      try { video.cancelVideoFrameCallback(recvState.vfcId); } catch (e) {}
+      recvState.vfcId = null;
+    }
+    if (recvState.rafId != null) {
+      cancelAnimationFrame(recvState.rafId);
+      recvState.rafId = null;
+    }
     stopCameraTracks();
-    $('camVideo').srcObject = null;
+    releaseWakeLock(recvState);
+    video.srcObject = null;
+    $('camHwControls').hidden = true;
     $('startCamBtn').disabled = false;
     $('stopCamBtn').disabled = true;
-    recvState.lastHashByLane = {};
+    recvState.lastFinderQuad = null;
+    recvState.lastFinderOk = false;
+    recvState.qrBoxes = [];
     drawOverlay();
   }
+
   $('startCamBtn').addEventListener('click', startCamera);
   $('stopCamBtn').addEventListener('click', stopCamera);
   $('cameraSelect').addEventListener('change', () => { if (recvState.stream) startCamera(); });
   $('resetRecvBtn').addEventListener('click', () => {
     recvState.core.reset();
-    recvState.lastHashByLane = {};
-    recvState.knownParams = null;
-    recvState.locked = false;
-    recvState.detHistory = [];
-    recvState.smoothRefs = null;
+    recvState.lastFinderQuad = null;
+    recvState.lastFinderOk = false;
+    recvState.lastRot = 0;
+    recvState.smoothCalRefs = null;
+    recvState.smoothMode = -1;
     recvState.smoothSession = null;
-    recvState.headerOk = 0;
-    recvState.bypassFails = 0;
-    recvState.qrPrev = null;
-    recvState.stripFails = 0;
+    recvState.detectedTransport = null;
+    recvState.autoMisses = 0;
+    recvState.recentMatrixHash = 0;
+    recvState.recentQrHashes = [];
+    recvState.qrBoxes = [];
+    recvState.framesAttempted = 0;
+    recvState.framesDecoded = 0;
     recvState.pendingBlob = null;
     recvState.received = null;
     $('recvFileList').innerHTML = '';
@@ -858,304 +1077,270 @@
     $('downloadAllBtn').hidden = true;
     $('saveFolderBtn').hidden = true;
     $('recvVerifyLine').textContent = '';
+    setEngineBadge(getRecvMode() === 'auto' ? 'Auto · Waiting' : 'Waiting', false);
     setRecvStatus('Reception reset.');
     updateRecvStats();
   });
 
   function drawRectified(sampled) {
     const canvas = $('rectPreview');
-    const strip = sampled.strip;
-    const W = strip.gridW, H = strip.gridH;
-    const mod = M.MODES[strip.mode] || M.MODES[0];
-    canvas.width = W * 3; canvas.height = H * 3;
+    const profile = sampled.params.profile;
+    const W = profile.gridW, H = profile.gridH;
+    const mod = M.MODES[sampled.params.mode];
+    const scale = Math.max(2, Math.floor(280 / W));
+    canvas.width = W * scale;
+    canvas.height = H * scale;
     const ctx = canvas.getContext('2d');
-    for (let idx = 0; idx < W * H; idx++) {
-      const bitPos = idx * mod.bpp;
-      const byte = sampled.bytes[bitPos >> 3] || 0;
-      const val = (byte >> (8 - mod.bpp - (bitPos & 7))) & ((1 << mod.bpp) - 1);
-      ctx.fillStyle = M.PALETTE_CSS[mod.colors[val]];
-      ctx.fillRect((idx % W) * 3, Math.floor(idx / W) * 3, 3, 3);
+    let bitPos = 0;
+    for (let r = 0; r < H; r++) {
+      for (let c = 0; c < W; c++) {
+        const val = M.readBits(sampled.bytes, bitPos, mod.bpp);
+        bitPos += mod.bpp;
+        const col = mod.palette[val];
+        ctx.fillStyle = 'rgb(' + col[0] + ',' + col[1] + ',' + col[2] + ')';
+        ctx.fillRect(c * scale, r * scale, scale, scale);
+      }
     }
   }
 
-  // --- Automatic quad refinement -------------------------------------------
-  // A few pixels of corner error destroys header decoding. When the header
-  // strip fails repeatedly, search small scale/shift perturbations of the
-  // quad around its centroid and keep the best-scoring alignment (header
-  // magic-bit matches + margin, or a fully decoded strip).
-  function alignmentScore(sampled) {
-    if (!sampled) return -1e9;
-    if (sampled.ok) return 10000 - (sampled.lowConfFrac || 0) * 4000;
-    if (sampled.reason === 'strip') {
-      return (sampled.magicMatches || 0) * 100 + (sampled.headerMargin || 0) * 50;
+  function handleQrTexts(texts, label) {
+    if (!texts || !texts.length || recvState.core.completed) return false;
+    let anyNew = false;
+    let anyAccepted = false;
+    for (const str of texts) {
+      const wire = P.qrDecodeFrame(str);
+      if (!wire) continue;
+      const h = quickHash(wire);
+      if (!rememberQrHash(h)) continue;
+      const r = recvState.core.feed(wire, 0);
+      if (r.status === 'frame' || r.status === 'complete' || r.status === 'dup') {
+        anyAccepted = true;
+        if (r.status !== 'dup') anyNew = true;
+      }
     }
-    return -1000;
+    if (anyAccepted) {
+      recvState.detectedTransport = 'qr';
+      recvState.autoMisses = 0;
+      recvState.framesDecoded++;
+      setEngineBadge(label + ' · ' + recvState.camFps.toFixed(0) + ' fps', true);
+      if (!recvState.core.completed && anyNew) {
+        setRecvStatus('Receiving ' + label + '… ' + Math.round(recvState.core.progress() * 100) + '%');
+      }
+      updateRecvStats();
+    }
+    return anyAccepted;
   }
-  function transformCorners(corners, scale, dx, dy) {
-    return corners.map((c) => [
-      0.5 + (c[0] - 0.5) * scale + dx,
-      0.5 + (c[1] - 0.5) * scale + dy,
-    ]);
-  }
-  function refineAlignment(img, pw, ph, lanes) {
-    const toPx = (cs) => cs.map((c) => [c[0] * pw, c[1] * ph]);
-    const laneQ = (cs) => Hg.splitQuad(toPx(cs), lanes, 0);
-    const q0 = laneQ(recvState.corners);
-    if (!q0) return false;
-    let bestScore = alignmentScore(M.sampleLane(img, q0));
-    let bestCorners = null;
-    const scales = [0.955, 0.97, 0.982, 1.018, 1.03, 1.045, 1.06];
-    const shifts = [-0.01, 0, 0.01];
-    for (const s of scales) {
-      for (const dx of shifts) {
-        for (const dy of shifts) {
-          const cs = transformCorners(recvState.corners, s, dx, dy);
-          const q = laneQ(cs);
-          if (!q) continue;
-          const sc = alignmentScore(M.sampleLane(img, q));
-          if (sc > bestScore) { bestScore = sc; bestCorners = cs; }
+
+  async function runBarcodeDetector(video, proc) {
+    if (!recvState.barcodeDetector) return false;
+    let results = null;
+    let srcW = video.videoWidth || proc.width;
+    let srcH = video.videoHeight || proc.height;
+    try {
+      results = await recvState.barcodeDetector.detect(video);
+    } catch (e) {
+      try {
+        srcW = proc.width;
+        srcH = proc.height;
+        results = await recvState.barcodeDetector.detect(proc);
+      } catch (e2) {
+        return false;
+      }
+    }
+    if (!results || !results.length) {
+      recvState.qrBoxes = [];
+      return false;
+    }
+    const texts = [];
+    const boxes = [];
+    for (const bc of results) {
+      if (bc.rawValue && bc.rawValue.startsWith('GZ')) {
+        texts.push(bc.rawValue);
+        if (bc.cornerPoints && bc.cornerPoints.length >= 4) {
+          boxes.push({ pts: bc.cornerPoints, srcW, srcH });
         }
       }
     }
-    if (bestCorners) {
-      recvState.corners = bestCorners;
-      recvState.userDragged = true; // don't let auto-detect overwrite the fix
-      recvState.lastHashByLane = {};
-      drawOverlay();
-      return true;
-    }
+    recvState.qrBoxes = boxes;
+    return handleQrTexts(texts, 'QR Hardware');
+  }
+
+  function dispatchQrWorker(img, multiTile) {
+    if (!recvState.qrWorker || recvState.qrWorkerBusy) return;
+    recvState.qrWorkerBusy = true;
+    const copy = img.data.slice();
+    recvState.qrWorker.postMessage(
+      { id: ++recvState.qrWorkerSeq, width: img.width, height: img.height, buffer: copy.buffer, multiTile },
+      [copy.buffer],
+    );
+  }
+
+  function runInlineJsQr(img) {
+    if (typeof jsQR === 'undefined') return false;
+    try {
+      const res = jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
+      if (res && res.data && res.data.startsWith('GZ')) {
+        return handleQrTexts([res.data], 'QR JS');
+      }
+    } catch (e) { /* ignore */ }
     return false;
   }
-  $('refineBtn').addEventListener('click', () => { recvState.wantRefine = true; });
-  $('rotateBtn').addEventListener('click', () => {
-    recvState.rotate = (recvState.rotate + 90) % 360;
-    $('rotateBtn').textContent = 'Rotate frame: ' + recvState.rotate + '°';
-    recvState.corners = [[0.08, 0.08], [0.92, 0.08], [0.92, 0.92], [0.08, 0.92]];
-    recvState.userDragged = false;
-    recvState.lastHashByLane = {};
-    recvState.prevFrame = null;
-    drawOverlay();
-    setRecvStatus('Processing frame rotated ' + recvState.rotate + '°. Auto-detect will re-find the screen.');
-  });
 
-  function processCameraFrame() {
+  async function onVideoFrame() {
+    if (!recvState.running) return;
+    if (recvState.busy) { scheduleNextVideoFrame(); return; }
     const video = $('camVideo');
-    if (!video || video.readyState < 2 || !video.videoWidth) return;
-    const mode = getRecvMode();
-    const proc = recvState.processCanvas;
-    const bw = 1024;
-    const bh = Math.round(bw * video.videoHeight / video.videoWidth);
-    const rot = recvState.rotate;
-    // Processing image dimensions (swapped when rotated 90/270).
-    const pw = (rot === 90 || rot === 270) ? bh : bw;
-    const ph = (rot === 90 || rot === 270) ? bw : bh;
-    if (proc.width !== pw || proc.height !== ph) {
-      proc.width = pw; proc.height = ph;
-      recvState.prevFrame = null;
-    }
-    const pctx = proc.getContext('2d', { willReadFrequently: true });
-    pctx.setTransform(1, 0, 0, 1, 0, 0);
-    pctx.fillStyle = '#000';
-    pctx.fillRect(0, 0, pw, ph);
-    if (rot === 90) { pctx.translate(pw, 0); pctx.rotate(Math.PI / 2); }
-    else if (rot === 180) { pctx.translate(pw, ph); pctx.rotate(Math.PI); }
-    else if (rot === 270) { pctx.translate(0, ph); pctx.rotate(-Math.PI / 2); }
-    pctx.drawImage(video, 0, 0, bw, bh);
-    pctx.setTransform(1, 0, 0, 1, 0, 0);
-    let img;
-    try { img = pctx.getImageData(0, 0, pw, ph); } catch (e) { return; }
-    recvState.tick++;
-
-    // Temporal blending (color mode): average with the previous camera
-    // frame when the picture barely changed. PWM banding phase drifts
-    // between camera frames, so averaging cancels much of it; the change
-    // gate prevents ghosting when the sender actually switched frames.
-    if (mode === 'color' && $('blendFrames').checked) {
-      const cur = img.data;
-      const prev = recvState.prevFrame;
-      if (prev && prev.length === cur.length) {
-        let diff = 0, n = 0;
-        for (let i = 0; i < cur.length; i += 48) {
-          diff += Math.abs(cur[i] - prev[i]) + Math.abs(cur[i + 1] - prev[i + 1]) + Math.abs(cur[i + 2] - prev[i + 2]);
-          n += 3;
-        }
-        if (n && diff / n < 16) {
-          for (let i = 0; i < cur.length; i += 4) {
-            cur[i] = Math.round(cur[i] * 0.55 + prev[i] * 0.45);
-            cur[i + 1] = Math.round(cur[i + 1] * 0.55 + prev[i + 1] * 0.45);
-            cur[i + 2] = Math.round(cur[i + 2] * 0.55 + prev[i + 2] * 0.45);
-          }
-        }
-      }
-      recvState.prevFrame = new Uint8ClampedArray(cur);
-    } else {
-      recvState.prevFrame = null;
-    }
-
-    // Auto corners: median-smoothed over recent detections, and locked
-    // once headers decode so detection jitter can't knock alignment away
-    // (the user should rarely need to drag corners by hand).
-    if (mode === 'color' && $('autoCorners').checked && !recvState.userDragged &&
-        !recvState.locked && recvState.tick % 5 === 0) {
-      const det = Hg.autoDetectQuad(img);
-      if (det) {
-        const fracs = det.map((p) => [p[0] / pw, p[1] / ph]);
-        recvState.detHistory.push(fracs);
-        if (recvState.detHistory.length > 5) recvState.detHistory.shift();
-        if (recvState.detHistory.length >= 3) {
-          const hist = recvState.detHistory;
-          const med = hist[0].map((_, i) => [0, 1].map((c) => {
-            const vals = hist.map((h) => h[i][c]).sort((a, b) => a - b);
-            return vals[Math.floor(vals.length / 2)];
-          }));
-          recvState.corners = recvState.corners.map((cur, i) => [
-            cur[0] * 0.5 + med[i][0] * 0.5,
-            cur[1] * 0.5 + med[i][1] * 0.5,
-          ]);
-        } else {
-          recvState.corners = fracs;
-        }
-      }
-    }
-    drawOverlay();
-
-    if (recvState.core.completed) return;
-
-    if (mode === 'qr') {
-      if (typeof jsQR === 'undefined') { setRecvStatus('QR decoder library failed to load.'); return; }
-      // Change gate: don't re-run the (expensive) QR locator on the same
-      // sender frame — at low sender fps most camera ticks are duplicates.
-      if (recvState.qrPrev && recvState.qrPrev.length === img.data.length) {
-        let diff = 0, n = 0;
-        const pf = recvState.qrPrev;
-        for (let i = 0; i < img.data.length; i += 64) {
-          diff += Math.abs(img.data[i] - pf[i]) + Math.abs(img.data[i + 1] - pf[i + 1]);
-          n += 2;
-        }
-        if (n && diff / n < 10) return;
-      }
-      recvState.qrPrev = new Uint8ClampedArray(img.data);
-      // Downscaled first: cheaper locator and often better on dense codes;
-      // full resolution as fallback.
-      let res = null;
-      if (!recvState.qrCanvas) recvState.qrCanvas = document.createElement('canvas');
-      const qc = recvState.qrCanvas;
-      const qw = 640, qh = Math.max(2, Math.round(ph * 640 / pw));
-      if (qc.width !== qw || qc.height !== qh) { qc.width = qw; qc.height = qh; }
-      const qctx = qc.getContext('2d', { willReadFrequently: true });
-      qctx.drawImage(proc, 0, 0, qw, qh);
-      try {
-        const qimg = qctx.getImageData(0, 0, qw, qh);
-        res = jsQR(qimg.data, qw, qh, { inversionAttempts: 'attemptBoth' });
-      } catch (e) { /* ignore */ }
-      if (!res || !res.binaryData) {
-        res = jsQR(img.data, pw, ph, { inversionAttempts: 'attemptBoth' });
-      }
-      if (!res || !res.binaryData) return;
-      const wire = new Uint8Array(res.binaryData);
-      const h = quickHash(wire);
-      if (recvState.lastHashByLane.qr === h) return;
-      recvState.lastHashByLane.qr = h;
-      const r = recvState.core.feed(wire, 24);
-      if (r.status === 'bad') setRecvStatus('QR frame rejected (' + r.reason + ') — keep holding steady.');
-      else if (r.status === 'frame') setRecvStatus('Receiving QR frames… ' + Math.round(recvState.core.progress() * 100) + '%');
-      updateRecvStats();
+    if (!video || video.readyState < 2 || !video.videoWidth) {
+      scheduleNextVideoFrame();
       return;
     }
 
-    // Color mode
-    const quadPx = recvState.corners.map((c) => [c[0] * pw, c[1] * ph]);
-    const lanes = parseInt($('recvLanes').value, 10);
-    const thr = parseInt($('confThreshold').value, 10) / 100;
-    let anyOk = false;
-    for (let lane = 0; lane < lanes; lane++) {
-      const laneQuad = Hg.splitQuad(quadPx, lanes, lane);
-      if (!laneQuad) continue;
-      let sampled = M.sampleLane(img, laneQuad, { refs: recvState.smoothRefs });
-      let bypass = false;
-      if (!sampled.ok && sampled.reason === 'strip' && recvState.knownParams) {
-        // Header glitched this frame; grid/nsym/frameLen are already known
-        // from earlier frames, so sample the data area directly.
-        const s2 = M.sampleLane(img, laneQuad, { knownParams: recvState.knownParams, refs: recvState.smoothRefs });
-        if (s2.ok) { sampled = s2; bypass = true; }
+    recvState.busy = true;
+    try {
+      const now = performance.now();
+      recvState.fpsCount++;
+      if (now - recvState.fpsWindowAt >= 1000) {
+        recvState.camFps = (recvState.fpsCount * 1000) / (now - recvState.fpsWindowAt);
+        recvState.fpsCount = 0;
+        recvState.fpsWindowAt = now;
       }
-      if (!sampled.ok) {
-        if (lane === 0 && sampled.reason === 'strip') recvState.stripFails++;
-        continue;
+
+      if (recvState.core.completed) return;
+
+      const userMode = getRecvMode();
+      const activeMode = userMode === 'auto' ? (recvState.detectedTransport || 'both') : userMode;
+
+      const vw = video.videoWidth, vh = video.videoHeight;
+      const maxDim = 1024;
+      const scale = Math.min(1, maxDim / Math.max(vw, vh));
+      const pw = Math.max(64, Math.round(vw * scale));
+      const ph = Math.max(64, Math.round(vh * scale));
+      const proc = recvState.processCanvas;
+      if (proc.width !== pw || proc.height !== ph) {
+        proc.width = pw;
+        proc.height = ph;
+        recvState.lastFinderQuad = null;
       }
-      if (lane === 0 && !bypass) {
-        recvState.stripFails = 0;
-        recvState.headerOk++;
-        recvState.locked = true; // stop auto-detect from moving a working alignment
-        recvState.knownParams = {
-          gridW: sampled.strip.gridW, gridH: sampled.strip.gridH,
-          nsym: sampled.strip.nsym, frameLen: sampled.strip.frameLen,
-          mode: sampled.strip.mode,
-        };
+
+      let img = null;
+      const needCanvas = activeMode !== 'qr' || !recvState.barcodeDetector;
+      if (needCanvas) {
+        const pctx = proc.getContext('2d', { willReadFrequently: true });
+        pctx.drawImage(video, 0, 0, pw, ph);
+        try { img = pctx.getImageData(0, 0, pw, ph); } catch (e) { return; }
       }
-      anyOk = true;
-      if (lane === 0) drawRectified(sampled);
-      if (sampled.lowConfFrac > thr) {
-        setRecvStatus('Frame too blurry/misaligned (' + Math.round(sampled.lowConfFrac * 100) + '% uncertain cells) — holding still…');
-        continue;
-      }
-      const wire = sampled.bytes.slice(0, sampled.strip.frameLen);
-      const h = quickHash(wire);
-      if (recvState.lastHashByLane[lane] === h) continue;
-      recvState.lastHashByLane[lane] = h;
-      const r = recvState.core.feed(wire, sampled.strip.nsym);
-      if (r.status === 'bad') {
-        setRecvStatus('Frame rejected (' + r.reason + ') — align corners carefully and hold steady.');
-        if (bypass && ++recvState.bypassFails >= 5) {
-          // Cached header params no longer match (sender settings changed).
-          recvState.knownParams = null;
-          recvState.bypassFails = 0;
-        }
-      } else if (r.status === 'frame' || r.status === 'complete') {
-        recvState.bypassFails = 0;
-        setRecvStatus('Receiving… ' + Math.round(recvState.core.progress() * 100) + '% of blocks solved');
-        // Smooth calibration refs over time (per session) to average out
-        // sensor noise/banding when classifying subsequent frames.
-        if (lane === 0 && sampled.refs) {
-          if (recvState.smoothSession !== recvState.core.sessionId) {
-            recvState.smoothRefs = null;
-            recvState.smoothSession = recvState.core.sessionId;
+
+      let gotFrame = false;
+      recvState.framesAttempted++;
+
+      // 1. Turbo QR path (native BarcodeDetector first, Worker fallback second).
+      if (activeMode === 'qr' || activeMode === 'both') {
+        if (recvState.barcodeDetector) {
+          gotFrame = await runBarcodeDetector(video, proc);
+        } else if (img) {
+          if (recvState.qrWorker) {
+            dispatchQrWorker(img, activeMode === 'qr');
+          } else {
+            gotFrame = runInlineJsQr(img);
           }
-          recvState.smoothRefs = recvState.smoothRefs
-            ? recvState.smoothRefs.map((ref, i) => ref.map((v, c) => v * 0.65 + sampled.refs[i][c] * 0.35))
-            : sampled.refs.map((ref) => [...ref]);
+        }
+      } else {
+        recvState.qrBoxes = [];
+      }
+
+      // 2. Matrix v2 path (4-corner 1:1:3:1:1 finder tracking + Golay + per-row pilots + erasure RS).
+      if (!gotFrame && img && (activeMode === 'color' || activeMode === 'both')) {
+        const det = Hg.detectFinderQuad(img, recvState.lastFinderQuad);
+        recvState.lastFinderQuad = det ? det.quad : null;
+        recvState.lastFinderOk = false;
+
+        if (det) {
+          const sampled = M.sampleFrame(img, det.quad, {
+            lastRot: recvState.lastRot,
+            smoothCalRefs: recvState.smoothCalRefs,
+            smoothMode: recvState.smoothMode,
+          });
+          if (sampled.ok) {
+            recvState.lastFinderOk = true;
+            recvState.lastRot = sampled.rot;
+            drawRectified(sampled);
+            const p = sampled.params;
+            const badge = 'Matrix ' + M.MODES[p.mode].name + ' ' + p.profile.id +
+              ' · ' + recvState.camFps.toFixed(0) + ' fps';
+            const wire = sampled.bytes.slice(0, p.frameLen);
+            const h = quickHash(wire);
+            if (h !== recvState.recentMatrixHash) {
+              const r = recvState.core.feed(wire, p.nsym, sampled.byteConf);
+              if (r.status === 'frame' || r.status === 'complete' || r.status === 'dup') {
+                recvState.recentMatrixHash = h;
+                recvState.detectedTransport = 'color';
+                recvState.autoMisses = 0;
+                recvState.framesDecoded++;
+                gotFrame = true;
+                setEngineBadge(badge, true);
+                if (recvState.smoothSession !== recvState.core.sessionId || recvState.smoothMode !== p.mode) {
+                  recvState.smoothCalRefs = sampled.calNormRefs.map((ref) => [...ref]);
+                  recvState.smoothMode = p.mode;
+                  recvState.smoothSession = recvState.core.sessionId;
+                } else {
+                  recvState.smoothCalRefs = recvState.smoothCalRefs.map((ref, k) => [
+                    ref[0] * 0.65 + sampled.calNormRefs[k][0] * 0.35,
+                    ref[1] * 0.65 + sampled.calNormRefs[k][1] * 0.35,
+                    ref[2] * 0.65 + sampled.calNormRefs[k][2] * 0.35,
+                  ]);
+                }
+                if (!recvState.core.completed) {
+                  const pct = Math.round(recvState.core.progress() * 100);
+                  const decPct = Math.round((recvState.framesDecoded / Math.max(1, recvState.framesAttempted)) * 100);
+                  setRecvStatus('Receiving ' + M.MODES[p.mode].name + ' ' + p.profile.id +
+                    '… ' + pct + '% solved · ' + decPct + '% frame hit rate');
+                }
+              } else {
+                setEngineBadge(badge + ' (RS miss)', false);
+                setRecvStatus('Found grid (' + M.MODES[p.mode].name + ' ' + p.profile.id +
+                  '), waiting for clean frame (' + r.reason + ')…');
+              }
+            } else {
+              gotFrame = true;
+              recvState.autoMisses = 0;
+              setEngineBadge(badge, true);
+            }
+          } else {
+            setEngineBadge('Finder locked · reading header…', false);
+          }
+        } else if (activeMode === 'color' && recvState.framesAttempted % 12 === 0) {
+          setEngineBadge('Matrix v2 · Scanning', false);
+          setRecvStatus('Scanning for 4 corner finders… fill the camera frame with the sender screen.');
+        }
+      } else if (activeMode === 'qr') {
+        recvState.lastFinderQuad = null;
+        recvState.lastFinderOk = false;
+      }
+
+      if (userMode === 'auto' && recvState.detectedTransport) {
+        if (!gotFrame) {
+          recvState.autoMisses++;
+          if (recvState.autoMisses >= 40) {
+            recvState.detectedTransport = null;
+            recvState.autoMisses = 0;
+            recvState.lastFinderQuad = null;
+            setEngineBadge('Auto · Searching', false);
+          }
         }
       }
-      if (recvState.core.completed) break;
+
+      drawOverlay();
+      updateRecvStats();
+    } finally {
+      recvState.busy = false;
+      scheduleNextVideoFrame();
     }
-    // Locked alignment stopped working: release so auto-detect can re-acquire.
-    if (recvState.locked && recvState.stripFails >= 25) {
-      recvState.locked = false;
-      recvState.detHistory = [];
-      recvState.stripFails = 0;
-    }
-    // Header unreadable repeatedly: alignment is likely off by a few px.
-    const now = Date.now();
-    if (!recvState.core.completed &&
-        (recvState.wantRefine || (!anyOk && recvState.stripFails >= 3 && now - recvState.lastRefineAt > 1500))) {
-      recvState.wantRefine = false;
-      recvState.lastRefineAt = now;
-      recvState.stripFails = 0;
-      const improved = refineAlignment(img, pw, ph, lanes);
-      setRecvStatus(improved
-        ? 'Alignment auto-refined — looking for frames…'
-        : 'Alignment search found no better corners. Drag the 4 handles exactly onto the white screen border, brighten the sender screen, and try the Small grid.');
-    } else if (!anyOk && recvState.tick % 10 === 0) {
-      setRecvStatus('Waiting for a decodable header (headers ok: ' + recvState.headerOk +
-        ', accepted: ' + recvState.core.accepted + ')… fill the frame, bright and steady; XS/Small grid is most forgiving.');
-    }
-    updateRecvStats();
   }
 
-  async function onReceiveComplete(blob, meta, core) {
+  async function onReceiveComplete(blob, meta) {
     recvState.pendingBlob = blob;
     recvState.pendingMeta = meta;
-    setRecvStatus('All blocks received — verifying…');
+    setRecvStatus('All blocks received — verifying SHA-256…');
     await openReceived(blob, meta);
   }
 
@@ -1163,18 +1348,15 @@
     try {
       const opened = await P.openBlob(blob, meta.flags);
       recvState.received = opened;
-      renderReceived(opened, meta, coreUnusedDuration());
-      setRecvStatus('Transfer complete.');
+      const dur = recvState.core.firstAt ? (Date.now() - recvState.core.firstAt) : 0;
+      renderReceived(opened, dur);
+      setRecvStatus('Transfer complete!');
     } catch (e) {
       setRecvStatus('Received data could not be opened: ' + e.message);
     }
   }
-  function coreUnusedDuration() {
-    const core = recvState.core;
-    return core.firstAt ? (Date.now() - core.firstAt) : 0;
-  }
 
-  function renderReceived(opened, meta, durationMs) {
+  function renderReceived(opened, durationMs) {
     const ul = $('recvFileList');
     ul.innerHTML = '';
     let allOk = true;
@@ -1194,12 +1376,11 @@
       ul.appendChild(li);
     });
     $('downloadAllBtn').hidden = opened.files.length === 0;
-    $('saveFolderBtn').hidden = !opened.files.length;
+    $('saveFolderBtn').hidden = opened.files.length === 0;
     $('recvVerifyLine').textContent =
       opened.files.length + ' file(s) · ' +
       (allOk ? 'all SHA-256 hashes verified' : 'WARNING: some hashes mismatch') +
       (durationMs ? ' · ' + (durationMs / 1000).toFixed(1) + 's reception' : '');
-    // Text preview
     const isText = opened.manifest.kind === 'text' ||
       (opened.files.length === 1 && /^text\//.test(opened.files[0].type || ''));
     if (isText && opened.files.length) {
@@ -1262,50 +1443,34 @@
     } catch (e) { setRecvStatus('Copy failed: ' + e.message); }
   });
 
-  // ---------------- simulator ----------------
+  // ---------------- simulator (Matrix v2 + real detectFinderQuad) ----------------
   const simState = {
-    timer: null, core: null, encoder: null, session: null, profile: null,
-    lanes: 1, nsym: 24, seqBase: 0, fed: 0, decoded: 0, startedAt: 0,
+    timer: null, core: null, encoder: null, session: null, fp: null,
+    seq: 0, fed: 0, decoded: 0, startedAt: 0, lastQuad: null, lastRot: 0,
   };
   $('simFps').addEventListener('input', (e) => { $('simFpsOut').textContent = e.target.value; });
   $('simNoise').addEventListener('input', (e) => { $('simNoiseOut').textContent = e.target.value; });
   $('simBright').addEventListener('input', (e) => { $('simBrightOut').textContent = (e.target.value / 100).toFixed(2); });
-
-  function combineLaneImages(images) {
-    const w = images.reduce((a, im) => a + im.width, 0);
-    const h = Math.max.apply(null, images.map((i) => i.height));
-    const out = { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
-    let ox = 0;
-    for (const im of images) {
-      for (let y = 0; y < im.height; y++) {
-        out.data.set(im.data.subarray(y * im.width * 4, (y + 1) * im.width * 4), (y * w + ox) * 4);
-      }
-      ox += im.width;
-    }
-    return out;
-  }
+  $('simBanding').addEventListener('input', (e) => { $('simBandingOut').textContent = (e.target.value / 100).toFixed(2); });
 
   async function runSimulator() {
-    stopSimulator();
-    const profile = M.PROFILES[$('simProfile').value];
-    const lanes = parseInt($('simLanes').value, 10);
+    stopSimulator(false);
+    const profileIdx = parseInt($('simProfile').value, 10);
+    const modMode = parseInt($('simModulation').value, 10);
+    const eccIdx = 1;
+    const fp = M.frameParams(profileIdx, modMode, eccIdx);
     const fps = parseInt($('simFps').value, 10);
-    const nsym = 24;
-    const cap = M.capacityBytes(profile);
-    const blockSize = P.framePayloadCapacity(cap, nsym);
-    const text = $('simText').value || 'GlazingData simulation payload. '.repeat(4);
+    const text = $('simText').value || 'GlazingData v2 simulation payload. '.repeat(4);
+    const tb = te.encode(text);
     const built = await buildSession(
-      [{ name: 'message.txt', type: 'text/plain', size: te.encode(text).length, data: te.encode(text) }],
-      { compress: true, kind: 'text', blockSize });
-    simState.encoder = built.encoder;
-    simState.session = built.session;
-    simState.profile = profile;
-    simState.lanes = lanes;
-    simState.nsym = nsym;
-    simState.seqBase = 0;
-    simState.fed = 0;
-    simState.decoded = 0;
-    simState.startedAt = Date.now();
+      [{ name: 'message.txt', type: 'text/plain', size: tb.length, data: tb }],
+      { compress: true, kind: 'text', blockSize: fp.blockSize },
+    );
+    Object.assign(simState, {
+      encoder: built.encoder, session: built.session, fp,
+      seq: 0, fed: 0, decoded: 0, startedAt: Date.now(),
+      lastQuad: null, lastRot: 0,
+    });
     simState.core = new ReceiverCore(async (blob, meta) => {
       const opened = await P.openBlob(blob, meta.flags);
       $('simOutText').value = opened.files.length ? new TextDecoder().decode(opened.files[0].data) : '';
@@ -1317,55 +1482,70 @@
       $('simProgressBar').style.width = '100%';
       stopSimulator(false);
     });
-    $('simStatus').textContent = 'Simulating camera at ' + fps + ' fps…';
+
+    $('simStatus').textContent = 'Simulating Matrix v2 (' + M.MODES[modMode].name + ' ' + fp.profile.id + ')…';
     $('simOutText').value = '';
     $('simProgressBar').style.width = '0%';
     $('runSimBtn').hidden = true;
     $('stopSimBtn').hidden = false;
 
-    const camW = 440, camH = 330;
-    const quad = [[36, 26], [404, 40], [392, 304], [48, 316]];
+    const camW = 640, camH = 480;
     const simCanvas = $('simCanvas');
-    simCanvas.width = camW; simCanvas.height = camH;
+    simCanvas.width = camW;
+    simCanvas.height = camH;
     const sctx = simCanvas.getContext('2d');
+    const rot90 = $('simRotate90').checked;
+    const m = M.layoutMetrics(fp.profile);
+    const srcW = m.totalW * 8;
+    const srcH = m.totalH * 8;
+    const quad = rot90
+      ? [[470, 32], [452, 448], [170, 438], [182, 42]]
+      : [[44, 48], [596, 66], [578, 428], [62, 412]];
 
     const tick = () => {
       if (!simState.core || simState.core.completed) return;
-      const maxSeq = simState.session.K * 6 + 600;
-      if (simState.seqBase > maxSeq) {
-        $('simStatus').textContent = 'Failed to decode — try lower noise / bigger grid.';
+      if (simState.seq > simState.session.K * 6 + 300) {
+        $('simStatus').textContent = 'Failed to decode — try lower noise / banding or sturdier modulation.';
         stopSimulator(false);
         return;
       }
-      const laneImgs = [];
-      const wires = [];
-      for (let lane = 0; lane < lanes; lane++) {
-        const seq = simState.seqBase + lane;
-        const fr = simState.encoder.encodeFrame(seq);
-        const wire = P.packFrame(simState.session, seq, fr.payload, nsym);
-        wires.push(wire);
-        const strip = P.stripEncode({ gridW: profile.gridW, gridH: profile.gridH, nsym, frameLen: wire.length, mode: 0 });
-        laneImgs.push(M.rasterizeLane(440, 330, wire, profile, strip));
-      }
-      const src = lanes === 1 ? laneImgs[0] : combineLaneImages(laneImgs);
-      const noise = parseInt($('simNoise').value, 10);
-      const bright = parseInt($('simBright').value, 10) / 100;
+      const fr = simState.encoder.encodeFrame(simState.seq);
+      const wire = P.packFrame(simState.session, simState.seq, fr.payload, fp.nsym);
+      const src = M.rasterizeFrame(srcW, srcH, wire, profileIdx, modMode, eccIdx);
       const cam = Hg.simulateCamera(src, quad, camW, camH, {
-        noise, brightness: bright, seed: (simState.seqBase * 7919 + 13) >>> 0,
+        noise: parseInt($('simNoise').value, 10),
+        brightness: parseInt($('simBright').value, 10) / 100,
+        banding: parseInt($('simBanding').value, 10) / 100,
+        glare: 22,
+        crosstalk: 0.7,
+        seed: (simState.seq * 7919 + 13) >>> 0,
       });
-      // Draw simulated camera view.
-      const imgData = new ImageData(new Uint8ClampedArray(cam.data), camW, camH);
-      sctx.putImageData(imgData, 0, 0);
-      simState.fed += lanes;
-      for (let lane = 0; lane < lanes; lane++) {
-        const laneQuad = Hg.splitQuad(quad, lanes, lane);
-        const sampled = M.sampleLane(cam, laneQuad);
-        if (!sampled.ok) continue;
-        simState.decoded++;
-        simState.core.feed(sampled.bytes.slice(0, sampled.strip.frameLen), sampled.strip.nsym);
-        if (simState.core.completed) break;
+
+      sctx.putImageData(new ImageData(new Uint8ClampedArray(cam.data), camW, camH), 0, 0);
+      simState.fed++;
+
+      // Real auto-detection (no ground-truth corners!).
+      const det = Hg.detectFinderQuad(cam, simState.lastQuad);
+      simState.lastQuad = det ? det.quad : null;
+      if (det) {
+        sctx.strokeStyle = '#3fb950';
+        sctx.lineWidth = 2.5;
+        sctx.beginPath();
+        det.quad.forEach((p, i) => { if (i === 0) sctx.moveTo(p[0], p[1]); else sctx.lineTo(p[0], p[1]); });
+        sctx.closePath();
+        sctx.stroke();
+
+        const sampled = M.sampleFrame(cam, det.quad, { lastRot: simState.lastRot });
+        if (sampled.ok) {
+          simState.lastRot = sampled.rot;
+          const r = simState.core.feed(sampled.bytes.slice(0, sampled.params.frameLen), sampled.params.nsym, sampled.byteConf);
+          if (r.status === 'frame' || r.status === 'complete' || r.status === 'dup') {
+            simState.decoded++;
+          }
+        }
       }
-      simState.seqBase += lanes;
+
+      simState.seq++;
       $('simStatFrames').textContent = String(simState.fed);
       $('simStatOk').textContent = String(simState.decoded);
       const sec = Math.max(0.1, (Date.now() - simState.startedAt) / 1000);
@@ -1378,6 +1558,7 @@
     simState.timer = setInterval(tick, 1000 / fps);
     tick();
   }
+
   function stopSimulator(resetButton = true) {
     if (simState.timer) clearInterval(simState.timer);
     simState.timer = null;
@@ -1392,8 +1573,10 @@
   renderSendList();
   renderPresets();
   renderHistory();
+  updateEstRate();
   updateRecvStats();
   drawOverlay();
+  initQrEngine().catch(() => {});
   window.addEventListener('resize', layoutCamwrap);
   if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
     navigator.mediaDevices.enumerateDevices().then(listCameras).catch(() => {});
