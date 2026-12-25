@@ -2,12 +2,16 @@
   'use strict';
   const Glaze = root.Glaze || (root.Glaze = {});
 
-  const VERSION = 1;
+  const VERSION = 2;
+  const MAGIC_VER = 0xa2;
   const FLAG_COMPRESSED = 2;
-  // Frame info header (22 bytes) + crc32(4) = 26 bytes before fountain payload.
-  const FRAME_HEADER_LEN = 26;
-  const MAGIC0 = 0x47; // 'G'
-  const MAGIC1 = 0x5a; // 'Z'
+  // Compact v2 header:
+  // [0]=0xA2 [1]=flags [2..3]=sessionId(u16) [4..6]=seq(u24) [7..10]=totalLen(u32) [11..14]=crc32
+  const FRAME_HEADER_LEN = 15;
+
+  const B45 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:';
+  const B45_MAP = new Int8Array(128).fill(-1);
+  for (let i = 0; i < B45.length; i++) B45_MAP[B45.charCodeAt(i)] = i;
 
   const te = new TextEncoder();
   const td = new TextDecoder();
@@ -22,10 +26,12 @@
   }
 
   function u16be(v) { return new Uint8Array([(v >> 8) & 255, v & 255]); }
+  function u24be(v) { return new Uint8Array([(v >>> 16) & 255, (v >>> 8) & 255, v & 255]); }
   function u32be(v) {
     return new Uint8Array([(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255]);
   }
   function readU16(b, o) { return (b[o] << 8) | b[o + 1]; }
+  function readU24(b, o) { return ((b[o] << 16) | (b[o + 1] << 8) | b[o + 2]) >>> 0; }
   function readU32(b, o) {
     return (((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0);
   }
@@ -51,11 +57,10 @@
   }
 
   // files: [{name, type, data:Uint8Array}]  opts: {compress, kind, textPreview}
-  // Returns {blob, manifest, flags, totalLen}
   async function prepareBlob(files, opts) {
     opts = opts || {};
     const manifest = {
-      app: 'glazingdata', v: 1,
+      app: 'glazingdata', v: VERSION,
       kind: opts.kind || 'files',
       createdAt: new Date().toISOString(),
       files: [],
@@ -81,7 +86,6 @@
     return { blob: stream, manifest, flags };
   }
 
-  // Reverse of prepareBlob. Returns {manifest, files:[{name,type,data,shaOk}]}
   async function openBlob(blob, flags) {
     let stream = blob;
     if (flags & FLAG_COMPRESSED) stream = await gunzip(stream);
@@ -92,7 +96,7 @@
     let off = 4 + mLen;
     const files = [];
     for (const meta of manifest.files || []) {
-      const data = stream.slice(off, off + meta.size); // copy
+      const data = stream.slice(off, off + meta.size);
       const shaOk = (await sha256Hex(data)) === meta.sha256;
       files.push({ name: meta.name, type: meta.type, data, shaOk });
       off += meta.size;
@@ -100,107 +104,172 @@
     return { manifest, files };
   }
 
-  // ---- Frame packing -------------------------------------------------------
-  // session: {sessionId, totalLen, blockSize, K, flags}
+  // ---- Compact v2 Frame Packing ----
+  // session: {sessionId, totalLen, flags}
   function packFrame(session, seq, payload, nsym) {
     const GF = Glaze.GF256;
-    const head = new Uint8Array(22);
-    head[0] = MAGIC0; head[1] = MAGIC1; head[2] = VERSION; head[3] = session.flags || 0;
-    head.set(u32be(session.sessionId >>> 0), 4);
-    head.set(u32be(seq >>> 0), 8);
-    head.set(u32be(session.totalLen >>> 0), 12);
-    head.set(u16be(session.blockSize & 0xffff), 16);
-    head.set(u32be(session.K >>> 0), 18);
+    const head = new Uint8Array(11);
+    head[0] = MAGIC_VER;
+    head[1] = session.flags || 0;
+    head.set(u16be(session.sessionId & 0xffff), 2);
+    head.set(u24be(seq >>> 0), 4);
+    head.set(u32be(session.totalLen >>> 0), 7);
     const body = concatBytes([head, payload]);
     const crc = GF.crc32(body);
     const info = concatBytes([head, u32be(crc), payload]);
-    return GF.rsEncodeInterleaved(info, nsym);
+    return nsym > 0 ? GF.rsEncodeInterleaved(info, nsym) : info;
   }
 
-  // encoded: exact RS-encoded bytes (length = frameLen from strip / QR string)
-  function unpackFrame(encoded, nsym) {
+  // encoded: exact RS-encoded bytes (nsym > 0) or raw info bytes (nsym === 0)
+  function unpackFrame(encoded, nsym, byteConfidence) {
     const GF = Glaze.GF256;
     if (!encoded || encoded.length < FRAME_HEADER_LEN + 1) return { ok: false, reason: 'short' };
-    const infoLen = GF.rsMaxPayloadForBudget(encoded.length, nsym);
-    if (infoLen < FRAME_HEADER_LEN || GF.rsEncodedLength(infoLen, nsym) !== encoded.length) {
-      return { ok: false, reason: 'length' };
+    let info;
+    let errorsFixed = 0;
+    if (nsym > 0) {
+      const infoLen = GF.rsMaxPayloadForBudget(encoded.length, nsym);
+      if (infoLen < FRAME_HEADER_LEN + 1 || GF.rsEncodedLength(infoLen, nsym) !== encoded.length) {
+        return { ok: false, reason: 'length' };
+      }
+      const dec = GF.rsDecodeInterleavedWithErasures(encoded, infoLen, nsym, byteConfidence);
+      if (!dec.ok) return { ok: false, reason: 'rs' };
+      info = dec.data;
+      errorsFixed = dec.errorsFixed;
+    } else {
+      info = encoded;
     }
-    const dec = GF.rsDecodeInterleaved(encoded, infoLen, nsym);
-    if (!dec.ok) return { ok: false, reason: 'rs' };
-    const info = dec.data;
-    if (info[0] !== MAGIC0 || info[1] !== MAGIC1 || info[2] !== VERSION) {
-      return { ok: false, reason: 'magic' };
-    }
-    const crcStored = readU32(info, 22);
-    const crcCheck = GF.crc32(concatBytes([info.subarray(0, 22), info.subarray(26)]));
+    if (info[0] !== MAGIC_VER) return { ok: false, reason: 'magic' };
+    const crcStored = readU32(info, 11);
+    const crcCheck = GF.crc32(concatBytes([info.subarray(0, 11), info.subarray(15)]));
     if (crcStored !== crcCheck) return { ok: false, reason: 'crc' };
+    const totalLen = readU32(info, 7);
+    const payload = info.slice(15);
+    if (totalLen === 0 || payload.length === 0) return { ok: false, reason: 'empty' };
+    const blockSize = payload.length;
+    const K = Math.max(1, Math.ceil(totalLen / blockSize));
     return {
       ok: true,
-      errorsFixed: dec.errorsFixed,
-      flags: info[3],
-      sessionId: readU32(info, 4),
-      seq: readU32(info, 8),
-      totalLen: readU32(info, 12),
-      blockSize: readU16(info, 16),
-      K: readU32(info, 18),
-      payload: info.slice(26),
+      errorsFixed,
+      flags: info[1],
+      sessionId: readU16(info, 2),
+      seq: readU24(info, 4),
+      totalLen,
+      blockSize,
+      K,
+      payload,
     };
   }
 
-  // ---- Strip header (color-matrix frames only) ------------------------------
-  // 9 bytes = 72 bits, repeated over 3 rows (majority vote on receiver).
-  // [0]='G' [1]='Z' [2]=ver<<4|mode [3]=gridW [4]=gridH [5]=nsym
-  // [6..7]=frameLen BE [8]=crc8 over [0..7]
-  function crc8(bytes) {
-    let crc = 0;
-    for (const b of bytes) {
-      crc ^= b;
-      for (let i = 0; i < 8; i++) crc = (crc & 0x80) ? (((crc << 1) ^ 0x07) & 255) : ((crc << 1) & 255);
+  // ---- Golay(24, 12) Matrix v2 Config Header ----
+  function crc4(v8) {
+    let reg = (v8 & 0xff) << 4;
+    for (let i = 11; i >= 4; i--) {
+      if (reg & (1 << i)) reg ^= 0x13 << (i - 4);
     }
-    return crc;
+    return (reg ^ 0x5) & 0x0f;
   }
 
-  function stripEncode(params) {
-    const out = new Uint8Array(9);
-    out[0] = MAGIC0; out[1] = MAGIC1;
-    out[2] = ((VERSION & 15) << 4) | ((params.mode || 0) & 15);
-    out[3] = params.gridW & 255;
-    out[4] = params.gridH & 255;
-    out[5] = params.nsym & 255;
-    out[6] = (params.frameLen >> 8) & 255;
-    out[7] = params.frameLen & 255;
-    out[8] = crc8(out.subarray(0, 8));
+  function golayHeaderEncode({ profileIdx, mode, eccIdx }) {
+    const cfg8 = ((profileIdx & 7) << 5) | ((mode & 3) << 3) | ((eccIdx & 3) << 1) | 1;
+    const d12 = (cfg8 << 4) | crc4(cfg8);
+    return Glaze.GF256.golayEncode(d12);
+  }
+
+  function golayHeaderDecode(llrs24) {
+    if (!llrs24 || llrs24.length < 24) return null;
+    const res = Glaze.GF256.golaySoftDecode(llrs24);
+    const d12 = res.data;
+    const cfg8 = (d12 >> 4) & 0xff;
+    const crc = d12 & 0x0f;
+    if ((cfg8 & 1) !== 1) return null;
+    if (crc4(cfg8) !== crc) return null;
+    const profileIdx = (cfg8 >> 5) & 7;
+    if (profileIdx >= 5) return null;
+    if (res.margin < 0.8) return null;
+    return {
+      profileIdx,
+      mode: (cfg8 >> 3) & 3,
+      eccIdx: (cfg8 >> 1) & 3,
+      margin: res.margin,
+    };
+  }
+
+  // ---- RFC 9285 Base45 (for QR Alphanumeric mode) ----
+  function base45Encode(bytes) {
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 2) {
+      if (i + 1 < bytes.length) {
+        let x = (bytes[i] << 8) | bytes[i + 1];
+        const e = Math.floor(x / 2025);
+        x %= 2025;
+        const d = Math.floor(x / 45);
+        const c = x % 45;
+        out += B45[c] + B45[d] + B45[e];
+      } else {
+        const x = bytes[i];
+        out += B45[x % 45] + B45[Math.floor(x / 45)];
+      }
+    }
     return out;
   }
 
-  function stripDecode(bytes) {
-    if (!bytes || bytes.length < 9) return null;
-    if (bytes[0] !== MAGIC0 || bytes[1] !== MAGIC1) return null;
-    if (crc8(bytes.subarray(0, 8)) !== bytes[8]) return null;
-    return {
-      version: bytes[2] >> 4, mode: bytes[2] & 15,
-      gridW: bytes[3], gridH: bytes[4], nsym: bytes[5],
-      frameLen: (bytes[6] << 8) | bytes[7],
-    };
+  function base45Decode(str) {
+    if (typeof str !== 'string') return null;
+    const n = str.length;
+    if (n === 0 || n % 3 === 1) return null;
+    const out = new Uint8Array(Math.floor(n / 3) * 2 + (n % 3 === 2 ? 1 : 0));
+    let oi = 0;
+    for (let i = 0; i < n;) {
+      const c0 = str.charCodeAt(i);
+      const c1 = str.charCodeAt(i + 1);
+      const c = c0 < 128 ? B45_MAP[c0] : -1;
+      const d = c1 < 128 ? B45_MAP[c1] : -1;
+      if (c < 0 || d < 0) return null;
+      if (i + 2 < n) {
+        const c2 = str.charCodeAt(i + 2);
+        const e = c2 < 128 ? B45_MAP[c2] : -1;
+        if (e < 0) return null;
+        const x = c + d * 45 + e * 2025;
+        if (x > 65535) return null;
+        out[oi++] = x >> 8;
+        out[oi++] = x & 255;
+        i += 3;
+      } else {
+        const x = c + d * 45;
+        if (x > 255) return null;
+        out[oi++] = x;
+        i += 2;
+      }
+    }
+    return out;
+  }
+
+  function qrEncodeFrame(wire) {
+    return 'GZ' + base45Encode(wire);
+  }
+
+  function qrDecodeFrame(str) {
+    if (typeof str !== 'string' || !str.startsWith('GZ')) return null;
+    return base45Decode(str.slice(2));
   }
 
   function randomSessionId() {
-    return (crypto.getRandomValues(new Uint32Array(1))[0] >>> 0);
+    return (crypto.getRandomValues(new Uint16Array(1))[0] % 65535) + 1;
   }
 
-  // Max fountain payload bytes a frame of `capacityBytes` wire bytes can carry.
   function framePayloadCapacity(capacityBytes, nsym) {
     const GF = Glaze.GF256;
-    const infoLen = GF.rsMaxPayloadForBudget(capacityBytes, nsym);
+    const infoLen = nsym > 0 ? GF.rsMaxPayloadForBudget(capacityBytes, nsym) : capacityBytes;
     return Math.max(0, infoLen - FRAME_HEADER_LEN);
   }
 
   Glaze.Protocol = {
-    VERSION, FLAG_COMPRESSED, FRAME_HEADER_LEN,
-    concatBytes, u16be, u32be, readU16, readU32, sha256Hex,
+    VERSION, MAGIC_VER, FLAG_COMPRESSED, FRAME_HEADER_LEN,
+    concatBytes, u16be, u24be, u32be, readU16, readU24, readU32, sha256Hex,
     prepareBlob, openBlob,
     packFrame, unpackFrame,
-    crc8, stripEncode, stripDecode,
+    crc4, golayHeaderEncode, golayHeaderDecode,
+    base45Encode, base45Decode, qrEncodeFrame, qrDecodeFrame,
     randomSessionId, framePayloadCapacity,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : self);

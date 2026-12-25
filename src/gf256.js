@@ -352,6 +352,243 @@
     return crc;
   }
 
+  // Decode RS(n, k) with known erasure positions (2e + s <= nsym).
+  function rsDecodeWithErasures(codeword, nsym, erasures) {
+    const n = codeword.length;
+    if (n > 255 || n <= nsym) return { ok: false, data: null, errorsFixed: 0 };
+    const k = n - nsym;
+    const eras = [];
+    const seen = new Uint8Array(n);
+    if (erasures) {
+      for (let i = 0; i < erasures.length && eras.length < nsym; i++) {
+        const pos = erasures[i];
+        if (pos >= 0 && pos < n && !seen[pos]) {
+          seen[pos] = 1;
+          eras.push(pos);
+        }
+      }
+    }
+    const s = eras.length;
+    if (s === 0) return rsDecode(codeword, nsym);
+
+    const { hasErrors, synd } = rsCalcSyndromes(codeword, nsym);
+    if (!hasErrors) return { ok: true, data: codeword.slice(0, k), errorsFixed: 0 };
+    const S = synd.subarray(1); // S[0..nsym-1]
+
+    // Erasure locator polynomial Psi(x) = prod(1 + X_j * x), lowest-degree first.
+    const eraX = new Array(s);
+    let psi = new Uint8Array([1]);
+    for (let j = 0; j < s; j++) {
+      const xj = gfPow(2, n - 1 - eras[j]);
+      eraX[j] = xj;
+      const nxt = new Uint8Array(psi.length + 1);
+      for (let i = 0; i < psi.length; i++) {
+        nxt[i] ^= psi[i];
+        nxt[i + 1] ^= gfMul(psi[i], xj);
+      }
+      psi = nxt;
+    }
+
+    // Forney modified syndromes T[i] = sum_{j=0..s} psi[j] * S[s + i - j].
+    const tLen = nsym - s;
+    const T = new Uint8Array(tLen);
+    for (let i = 0; i < tLen; i++) {
+      const m = s + i;
+      let acc = 0;
+      for (let j = 0; j <= s; j++) acc ^= gfMul(psi[j], S[m - j]);
+      T[i] = acc;
+    }
+
+    const maxE = Math.floor(tLen / 2);
+    for (let L = 0; L <= maxE; L++) {
+      const errPos = [];
+      const errX = [];
+      if (L === 0) {
+        let anyT = false;
+        for (let i = 0; i < tLen; i++) if (T[i] !== 0) { anyT = true; break; }
+        if (anyT) continue;
+      } else {
+        const A = [];
+        const b = new Uint8Array(L);
+        for (let row = 0; row < L; row++) {
+          const m = L + row;
+          const r = new Uint8Array(L);
+          for (let j = 1; j <= L; j++) r[j - 1] = T[m - j];
+          A.push(r);
+          b[row] = T[m];
+        }
+        const lam = gfSolve(A, b);
+        if (!lam || lam[L - 1] === 0) continue;
+        // Lambda(x) = 1 + lam[0]*x + ... + lam[L-1]*x^L
+        for (let pos = 0; pos < n; pos++) {
+          if (seen[pos]) continue;
+          const c = n - 1 - pos;
+          const xiInv = gfPow(2, c === 0 ? 0 : 255 - (c % 255));
+          let val = 1, xp = xiInv;
+          for (let j = 0; j < L; j++) {
+            val ^= gfMul(lam[j], xp);
+            xp = gfMul(xp, xiInv);
+          }
+          if (val === 0) {
+            errPos.push(pos);
+            errX.push(gfPow(2, c));
+          }
+        }
+        if (errPos.length !== L) continue;
+      }
+
+      const allPos = eras.concat(errPos);
+      const allX = eraX.concat(errX);
+      const M = allPos.length;
+      const VA = [];
+      for (let i = 0; i < M; i++) {
+        const r = new Uint8Array(M);
+        for (let j = 0; j < M; j++) r[j] = gfPow(allX[j], i);
+        VA.push(r);
+      }
+      const E = gfSolve(VA, S.subarray(0, M));
+      if (!E) continue;
+      const fixed = new Uint8Array(codeword);
+      let actualFixed = 0;
+      for (let j = 0; j < M; j++) {
+        if (E[j] !== 0) {
+          fixed[allPos[j]] ^= E[j];
+          actualFixed++;
+        }
+      }
+      if (!rsCalcSyndromes(fixed, nsym).hasErrors) {
+        return { ok: true, data: fixed.slice(0, k), errorsFixed: actualFixed };
+      }
+    }
+    return { ok: false, data: null, errorsFixed: 0 };
+  }
+
+  // Interleaved multi-block RS decode with optional soft-confidence erasure rescue.
+  function rsDecodeInterleavedWithErasures(encoded, payloadLen, nsym, byteConfidence) {
+    if (nsym <= 0) {
+      return { ok: true, data: encoded.slice(0, payloadLen), errorsFixed: 0 };
+    }
+    const maxData = 255 - nsym;
+    const numBlocks = Math.max(1, Math.ceil(payloadLen / maxData));
+    const expectedLen = payloadLen + numBlocks * nsym;
+    if (encoded.length < expectedLen) {
+      return { ok: false, data: null, errorsFixed: 0 };
+    }
+
+    const baseLen = Math.floor(payloadLen / numBlocks);
+    const extra = payloadLen % numBlocks;
+    const blocks = new Array(numBlocks);
+    const confBlocks = byteConfidence ? new Array(numBlocks) : null;
+    let maxTotalLen = 0;
+    for (let b = 0; b < numBlocks; b++) {
+      const totalB = baseLen + (b < extra ? 1 : 0) + nsym;
+      blocks[b] = new Uint8Array(totalB);
+      if (confBlocks) confBlocks[b] = new Float32Array(totalB);
+      if (totalB > maxTotalLen) maxTotalLen = totalB;
+    }
+
+    let idx = 0;
+    for (let col = 0; col < maxTotalLen; col++) {
+      for (let b = 0; b < numBlocks; b++) {
+        if (col < blocks[b].length) {
+          blocks[b][col] = encoded[idx];
+          if (confBlocks) confBlocks[b][col] = idx < byteConfidence.length ? byteConfidence[idx] : 1e9;
+          idx++;
+        }
+      }
+    }
+
+    const out = new Uint8Array(payloadLen);
+    let outOff = 0;
+    let totalFixed = 0;
+    for (let b = 0; b < numBlocks; b++) {
+      const blk = blocks[b];
+      let res = rsDecode(blk, nsym);
+      if (!res.ok && confBlocks) {
+        const cb = confBlocks[b];
+        const order = new Array(blk.length);
+        for (let i = 0; i < blk.length; i++) order[i] = i;
+        order.sort((a, c) => cb[a] - cb[c]);
+        const rawCounts = [
+          Math.min(nsym - 2, Math.round(nsym * 0.65)),
+          Math.max(2, nsym - 4),
+          nsym,
+        ];
+        const tried = new Set();
+        for (const rc of rawCounts) {
+          const s = Math.max(1, Math.min(nsym, Math.min(blk.length, rc)));
+          if (tried.has(s)) continue;
+          tried.add(s);
+          res = rsDecodeWithErasures(blk, nsym, order.slice(0, s));
+          if (res.ok) break;
+        }
+      }
+      if (!res.ok) return { ok: false, data: null, errorsFixed: totalFixed };
+      out.set(res.data, outOff);
+      outOff += res.data.length;
+      totalFixed += res.errorsFixed;
+    }
+    return { ok: true, data: out, errorsFixed: totalFixed };
+  }
+
+  // Extended Golay(24, 12) code (minimum distance 8) with fast soft-ML decoding.
+  const GOLAY_B = [
+    0b110111000101, 0b101110001011, 0b011100010111, 0b111000101101,
+    0b110001011011, 0b100010110111, 0b000101101111, 0b001011011101,
+    0b010110111001, 0b101101110001, 0b011011100011, 0b111111111110,
+  ];
+  let GOLAY_CODEWORDS = null;
+
+  function golayEncode(d12) {
+    const d = d12 & 0xfff;
+    let p = 0;
+    for (let i = 0; i < 12; i++) {
+      if ((d >> (11 - i)) & 1) p ^= GOLAY_B[i];
+    }
+    return (d << 12) | p;
+  }
+
+  function ensureGolayCodewords() {
+    if (GOLAY_CODEWORDS) return GOLAY_CODEWORDS;
+    const arr = new Int32Array(4096);
+    for (let d = 0; d < 4096; d++) arr[d] = golayEncode(d);
+    GOLAY_CODEWORDS = arr;
+    return arr;
+  }
+
+  // llrs: 24 floats (positive = bit 1, negative = bit 0).
+  function golaySoftDecode(llrs) {
+    const codewords = ensureGolayCodewords();
+    const t0 = new Float32Array(256);
+    const t1 = new Float32Array(256);
+    const t2 = new Float32Array(256);
+    for (let b = 0; b < 256; b++) {
+      let s0 = 0, s1 = 0, s2 = 0;
+      for (let k = 0; k < 8; k++) {
+        const sign = ((b >> (7 - k)) & 1) ? 1 : -1;
+        s0 += sign * llrs[k];
+        s1 += sign * llrs[8 + k];
+        s2 += sign * llrs[16 + k];
+      }
+      t0[b] = s0;
+      t1[b] = s1;
+      t2[b] = s2;
+    }
+    let bestD = 0, bestScore = -1e9, secondScore = -1e9;
+    for (let d = 0; d < 4096; d++) {
+      const cw = codewords[d];
+      const sc = t0[cw >>> 16] + t1[(cw >>> 8) & 255] + t2[cw & 255];
+      if (sc > bestScore) {
+        secondScore = bestScore;
+        bestScore = sc;
+        bestD = d;
+      } else if (sc > secondScore) {
+        secondScore = sc;
+      }
+    }
+    return { data: bestD, score: bestScore, margin: bestScore - secondScore };
+  }
+
   Glaze.GF256 = {
     gfMul,
     gfDiv,
@@ -359,10 +596,14 @@
     gfInv,
     rsEncode,
     rsDecode,
+    rsDecodeWithErasures,
     rsEncodeInterleaved,
     rsDecodeInterleaved,
+    rsDecodeInterleavedWithErasures,
     rsEncodedLength,
     rsMaxPayloadForBudget,
+    golayEncode,
+    golaySoftDecode,
     crc32,
     crc16,
   };

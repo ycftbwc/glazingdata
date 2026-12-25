@@ -1,154 +1,127 @@
 # GlazingData
 
-**LocalSend, but the file travels as light.** One device's screen shows a
-fast endless stream of color-matrix frames; another device's camera reads
-them. No network, no cable, no account, no pairing server — just a screen
-and a camera.
+**LocalSend, but the file travels as light.** One device's screen displays an
+animated optical stream; another device's camera reads it back. Zero-build
+static HTML/CSS/JS — no network, cable, account, or server.
 
-Open it on two devices (or use the built-in simulator) and try it:
+Live site (once GitHub Pages is enabled in repo Settings):
 **https://ycftbwc.github.io/glazingdata/**
 
-Zero-build static HTML/CSS/JS. Everything runs locally in the browser;
-files never leave the two devices.
+## What's new in v2
 
-## How it works
+GlazingData v2 replaces fragile border-thresholding and slow pure-JS byte QR
+with a hardened screen-to-camera architecture:
 
-1. **Color-matrix frames (fastest mode).** Each frame is a grid of 16
-   maximally-separated colors — 4 bits per cell — plus:
-   - a **calibration strip** (all 16 colors) the receiver fingerprints under
-     your actual lighting/screen to classify cells;
-   - a **binary header strip** (grid size, error-correction level, frame
-     length) repeated 3× with majority voting;
-   - **Reed–Solomon parity** (GF(256), interleaved) over the whole frame.
-2. **Fountain coding (LT).** The payload is cut into blocks and broadcast as
-   an endless stream of XOR combinations (first `K` frames systematic,
-   then Robust-Soliton LT frames). The receiver needs only *enough*
-   distinct frames — dropped, blurred, or glared frames simply don't count,
-   and decoding starts as soon as the linear system closes (peeling +
-   Gaussian elimination fallback).
-3. **Perspective sampling.** The receiver locates the screen's bright
-   border (auto-detect) and maps it to a flat grid with a homography;
-   corners can be dragged by hand. Low-confidence frames (cells whose
-   nearest two palette colors are nearly tied) are rejected.
-4. **Parallel lanes.** Show 2 or 4 independent frames side-by-side to
-   multiply throughput (and combat rolling-shutter effects).
-5. **Animated-QR mode.** The same fountain frames ride inside byte-mode QR
-   codes when you prefer maximum compatibility.
-
-Prior art that informed the design: **Cimbar** (color icon matrices for
-screen-to-camera), **Decimen Optical Transfer** / **OMD** / **TXQR**
-(fountain-coded animated QR file transfer — OMD reported ~33 KB/s
-wall-clock in a browser), and **LocalSend** for the feature set.
+1. **Matrix v2 (fastest & most reliable)**
+   - **4 corner 1:1:3:1:1 fiducial finders** with block min/max adaptive
+     thresholding, sub-pixel center refinement, fast ROI corner tracking, and
+     automatic 0°/90°/180°/270° orientation detection — zero manual corner
+     dragging and zero rotate button.
+   - **Differential Extended Golay(24,12) headers** (top normal, bottom
+     inverted) with fast soft-ML decoding and CRC-4 verification. The receiver
+     auto-detects grid size, color modulation, and ECC level on every frame.
+   - **Per-row B/W checkerboard pilots** flanking every data row to cancel PWM
+     row banding, vignetting, and glare gradients locally row-by-row.
+   - **Dual calibration strips** (top & bottom) normalizing display/camera color
+     crosstalk and white balance for 4-color, 8-color, and 16-color modes.
+   - **4 modulation rungs:** B/W (1 bpp), 4-Color tetrahedron (2 bpp, default),
+     8-Color RGB cube (3 bpp), and 16-Color extended (4 bpp).
+   - **Erasure-assisted interleaved Reed–Solomon:** per-cell margin confidence
+     feeds directly into RS erasure+error decoding (`2e + s <= nsym`) instead
+     of throwing away noisy frames before decoding.
+2. **Turbo QR (universal compatibility & hardware-accelerated)**
+   - **RFC 9285 Base45 Alphanumeric encoding** at EC Level L with zero redundant
+     outer RS parity (`nsym = 0`), reducing module count and enabling safe UTF-8
+     `rawValue` output.
+   - **Native `BarcodeDetector` fast path** on Android Chrome / supported
+     browsers — decodes 1, 2 (`2×1`), or 4 (`2×2`) QR tiles simultaneously in
+     hardware.
+   - **Off-main-thread `jsQR` Web Worker** fallback (`src/qr-worker.js`) with
+     automatic multi-tile cropping and no broken pixel-diff stall gate.
+3. **OFG Fountain Coding + Compact 15-byte Frames**
+   - Frame header trimmed from 26 B → **15 B** (`MAGIC_VER = 0xA2`).
+   - **Incremental On-The-Fly Gaussian Elimination (OFG)** over GF(2) for
+     `K ≤ 512` gives **0–3% frame overhead** from frame 0 *and* on mid-stream
+     late joins.
+   - Periodic systematic blocks keep large-`K` (`K > 512`) peeling decodable
+     even when joining late.
+4. **Hands-free Receiver UX**
+   - Default **Auto** mode scans for both Matrix v2 and Turbo QR and locks on
+     automatically.
+   - Hardware camera controls (`focusMode: 'continuous'`, zoom slider,
+     exposure compensation slider + `-1 EV` anti-glare button) appear whenever
+     the device camera exposes them.
+   - Receiver wake lock, `requestVideoFrameCallback` loop, live green/cyan
+     finder overlay, rectified preview, and live block-map visualizer.
 
 ## Throughput (display-side theoretical)
 
-Payload bytes per frame × fps, per lane (balanced error correction):
+Payload bytes per frame × fps (Balanced ECC, `nsym = 28`):
 
-| Grid | Payload/frame | @30 fps | @60 fps |
-|------|--------------:|--------:|--------:|
-| 28×20 (XS) | 206 B | ~6 KB/s | ~12 KB/s |
-| 36×24 (S) | 358 B | ~10 KB/s | ~21 KB/s |
-| 48×32 (M) | 667 B | ~20 KB/s | ~39 KB/s |
-| 64×40 (L) | 1129 B | ~33 KB/s | ~66 KB/s |
-| 84×52 (XL) | 1942 B | ~57 KB/s | ~114 KB/s |
+| Grid | Mode | Payload/frame | @12 fps | @24 fps |
+|------|------|--------------:|--------:|--------:|
+| 36×14 (XS) | B/W (1 bpp) | 28 B | 0.3 KB/s | 0.7 KB/s |
+| 48×20 (S) | 4-Color (2 bpp) | 197 B | 2.3 KB/s | 4.6 KB/s |
+| 64×28 (M) | 8-Color (3 bpp) | 573 B | 6.7 KB/s | 13.4 KB/s |
+| 84×38 (L) | 8-Color (3 bpp) | 1042 B | 12.2 KB/s | 24.4 KB/s |
+| 104×48 (XL) | 16-Color (4 bpp) | 2201 B | 25.8 KB/s | 51.6 KB/s |
 
-Multiply by lane count. The 4-color mode carries half and the binary
-(black & white) mode a quarter of these rates — use them when the screen/camera
-color reproduction is too poor for 16 colors; binary cells are far larger
-targets than QR modules at the same frame size.
+Turbo QR (Base45 Alphanumeric, EC L, `nsym = 0`, 220 B preset = 205 B payload):
+- 1 tile @12 fps ≈ 2.4 KB/s · 2 tiles (`2×1`) @12 fps ≈ 4.8 KB/s · 4 tiles (`2×2`) @12 fps ≈ 9.6 KB/s.
 
-Real-world rate is bounded by the receiver camera
-(typically 30 fps capture), focus, distance, and decode CPU — expect a
-fraction of the theoretical display rate, in the same range as other
-browser screen-to-camera systems. The receiver UI shows measured
-accepted-frame throughput live.
+Actual transfer speed depends on camera capture rate, focus, glare, and CPU.
 
-### Getting a reliable link on modest hardware
+## Features
 
-Monitor *resolution* per se is not the limiter — the **physical size of
-each QR module / color cell on the screen** is (displayed code size ÷
-modules per code, times pixel pitch), together with camera distance and
-focus. A half-screen browser window on a 4K monitor still produces tiny
-modules. For weak screens/cameras:
-
-- Send **fullscreen** (`Fullscreen` button / F11) at max brightness, phone
-  steady at 25–50 cm, screen filling the camera frame.
-- Start with the most forgiving settings — XS/Small grid, **Black & white**
-  modulation, 10–15 fps, High error correction, QR size **Reliable** — and
-  only raise speed/density once frames flow steadily.
-- Progress is fountain-coded: the receiver needs only a steady trickle of
-  good frames, not every frame. If progress stalls, the usual causes are
-  distance/focus, glare, or codes that are physically too small — not the
-  transfer protocol.
-
-## Features (LocalSend-style)
-
-- Send **multiple files, a whole folder, or a text message** (drag & drop supported);
-  images are auto-transcoded to small AVIF (max 1280px, WebP/JPEG fallback,
-  original kept if nothing is smaller) so photos cross the link fast
-- Receive: per-file save, **download all**, or **save into a chosen folder**
-  (`showDirectoryPicker` where available)
-- Optional **gzip compression** when smaller
-- **SHA-256 verification** of every received file
-- Transfer **history** with **favorites** (star entries), persisted in
-  `localStorage`
-- **Favorite send profiles** (saved transport presets)
-- Pause/resume, loop toggle, fullscreen sender stage, screen wake-lock
-- Camera selection, adaptive auto corner detection (Otsu threshold +
-  largest bright component, median-smoothed and locked once headers decode —
-  manual corner dragging is only a fallback), automatic alignment refinement
-  search, header-bypass sampling once grid parameters are learned,
-  gain-tolerant classification (PWM banding/vignetting), blur rejection
-  threshold, rectified-preview feedback
-- Color modulation ladder: 16 colors (fastest) → 4 colors → black & white
-  (most robust on poor screens/cameras), auto-detected by the receiver from
-  each frame's header strip
-- Sender frames are vsync-locked (drawn only inside `requestAnimationFrame`)
-  so rolling-shutter cameras don't capture half-old/half-new frames, and the
-  stage aspect matches the grid so cells render square; defaults are
-  modest-hardware friendly (Small grid, 15 fps)
-- Landscape phones work on both sides (stage follows lane aspect, camera box
-  follows video aspect); a Rotate-frame control handles cameras that deliver
-  sideways frames, and gated temporal blending averages out screen flicker
-- No encryption: payloads travel only as light between the two devices
-  (nothing is uploaded), but anyone who can see the sender screen can read it
-- **Loopback simulator**: fake camera with perspective warp, dimming and
-  noise, decoded by the exact receiver code — no second device needed
-- Works from any static host; camera access requires HTTPS or localhost
+- Quick 1-click sender presets (`Reliable QR`, `Fast 2× QR`, `4-Color Matrix`,
+  `Turbo 8-Color`, `Max Speed`)
+- Send multiple files, folders, or text; optional automatic AVIF image shrinking
+  (max 1280px, WebP/JPEG fallback)
+- Optional gzip compression, loop toggle, pause/resume, fullscreen stage,
+  wake lock, saved send profiles, and local transfer history with favorites
+- Per-file download, Download All, Save to Folder (`showDirectoryPicker`), and
+  SHA-256 verification
+- Built-in **Loopback simulator** using the real `detectFinderQuad` + Matrix v2
+  decoder under configurable noise, brightness, PWM banding, glare, crosstalk,
+  and 90° rotation
+- No encryption: data moves strictly locally as visible light (never uploaded),
+  but anyone who can see the screen can read it
 
 ## Running locally
 
-Any static file server works, e.g.:
-
 ```sh
 python3 -m http.server 8000
-# then open http://localhost:8000 (camera needs localhost or HTTPS)
+# open http://localhost:8000 (camera requires localhost or HTTPS)
 ```
 
 ## Tests
 
 ```sh
-node tests/run.mjs        # or: deno run --allow-read tests/run.mjs
+deno run --allow-read tests/run.mjs   # or: node tests/run.mjs
 ```
 
-The suite covers GF(256) arithmetic, Reed–Solomon correction, LT fountain
-coding under frame loss, gzip blob round-trips, frame packing,
-color-matrix sampling, simulated-camera end-to-end transfers (single and
-dual lane), corner auto-detection (incl. dim screen and bright-room
-distractor cases), header alignment scoring, and the QR transport.
+Tests cover GF(256), RS errors & erasures (`20 erasures + 2 unknown errors`),
+interleaved RS erasure rescue, Extended Golay(24,12) min-weight & soft-ML
+header decoding, RFC 9285 Base45 & Alphanumeric QR round-trip, OFG fountain
+(including late joins under 25–30% loss), large-`K` peeling, v2 compact frames,
+cross-byte 3-bpp bit packing, `detectFinderQuad` under perspective / 90° / 180°
+/ dim+glare+banding+vignette+lamp clutter / tracking fast-path, and full
+Matrix v2 E2E transfers across B/W, 4-Color, 8-Color, and 16-Color with 90°
+rotation, 0.40 PWM banding, +30 glare, crosstalk, and noise.
 
 ## Project layout
 
 | Path | What |
 |------|------|
-| `index.html`, `styles.css` | UI shell |
-| `src/gf256.js` | GF(256) + Reed–Solomon (interleaved) + CRC32/16 |
-| `src/fountain.js` | LT fountain encoder/decoder (peeling + Gaussian elimination) |
-| `src/protocol.js` | Manifest, framing, compression |
-| `src/matrix.js` | 16-color palette, lane layout, rendering & sampling |
-| `src/homography.js` | Perspective math, corner detection, camera simulator |
-| `src/app.js` | Sender/receiver/simulator UI logic |
-| `vendor/` | `qrcode-generator` (QR encode) and `jsQR` (QR decode) — see `THIRD_PARTY_NOTICES.md` |
+| `index.html`, `styles.css` | UI shell (cache-busted `?v=2`) |
+| `src/gf256.js` | GF(256), interleaved RS error+erasure, Extended Golay(24,12), CRC |
+| `src/fountain.js` | OFG GF(2) fountain codec (`K ≤ 512`) + periodic-systematic LT (`K > 512`) |
+| `src/protocol.js` | Compact v2 framing, Golay headers, Base45, manifest/gzip |
+| `src/homography.js` | Homography math, 4-corner 1:1:3:1:1 finder detector, camera simulator |
+| `src/matrix.js` | Matrix v2 layout, pilots, calibration strips, rendering & sampling |
+| `src/qr-worker.js` | Off-main-thread multi-tile `jsQR` fallback worker |
+| `src/app.js` | Sender, auto-tracking receiver, hardware controls, simulator UI |
+| `vendor/` | `qrcode-generator` & `jsQR` (see `THIRD_PARTY_NOTICES.md`) |
 
 ## License
 
